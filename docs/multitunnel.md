@@ -8,8 +8,10 @@
 | --- | --- |
 | M0 · خط مبنا | خط مبنا بر پایهٔ `e7fda9f` و تغییرات محلی مسیر و TUI ثبت شد. شمار فایل‌ها ۷۸ بود و بازپخش diff محتوای ۷۶ فایل قابل ردیابی در Git را بازسازی کرد. تست‌های Go، ساخت هر دو معماری و آزمایش‌های شبکه، عامل، محصول و Naive در محیط ایزوله اجرا شدند. |
 | M1 · موجودی نصب قدیمی | `migration inspect` حالت خواندنی آفلاین و محلی دارد. خروجی تکرارشونده روی نمونه‌های نصب wizard، دستی، Naive مرحله‌ای و عملیات نیمه‌تمام بررسی شد. روی نصب آزمایشگاهی، ترجیح runtime و دیسک خوانده شد و شناسهٔ فرایندهای FRP، HAProxy، UDP و watch در طول بررسی ثابت ماند. |
-| M2 · مالکیت و journal محلی | [مدل listener](../internal/domain/reservation.go)، [snapshot](../internal/store/snapshot.go) و [reconciler محلی](../internal/provision/local.go) پیاده و آزمایش شده‌اند. اتصال writer جدید به اجرای محصول به مرحلهٔ provisioning وابسته است. FRP و HAProxy از طریق adapter مخصوص آزمایشگاه بررسی شدند. |
-| M3 · provisioning دو سر و بازیابی آفلاین | بازیابی پاسخ گم‌شدهٔ enrollment و اعتبارسنجی امضای plan آفلاین پیاده شده‌اند. RPCهای نسخه‌دار و احراز هویت peer بر اساس هویت و incarnation، اجرای عملیات از کنسول، امضای بستهٔ انتشار و receipt، و تمرین بازیابی دو میزبان باقی‌اند. |
+| M2 · مالکیت و journal محلی | [مدل listener](../internal/domain/reservation.go)، [snapshot](../internal/store/snapshot.go) و [reconciler محلی](../internal/provision/local.go) پیاده و آزمایش شده‌اند. آزمون adapter قدیمی آزمایشگاه برای FRP و HAProxy باقی است. فرمان اختیاری M3a از همین journal استفاده می‌کند. |
+| M3a · اجرای محلی قابل‌بازیابی | ایجاد نسل اول TCP در سمت ایران با `neo-tunnel local` و peer از پیش پیکربندی‌شده پیاده شد. آزمایش انتها‌به‌انتها در Linux/systemd arm64 اجرا شد. ساخت Linux amd64 موفق بود و آزمون کامل runtime آن در این محیط مسدود شد. |
+| M3b · رزرو احرازشدهٔ راه دور | قرارداد opt-in نسخهٔ ۲ برای capability، رزرو و بازیابی receipt پیاده شد. بازیابی ACK پس از راه‌اندازی فرایندهای تازه روی دو میزبان آزمایشگاهی Linux/systemd arm64 تأیید شد. |
+| ادامهٔ M3 · فعال‌سازی دو سر و بازیابی کنسولی | بازیابی پاسخ گم‌شدهٔ enrollment و اعتبارسنجی امضای plan آفلاین پیاده شده‌اند. remote Activate، اتصال بستهٔ امضاشده و receipt به اجرای کنسولی و تمرین بازیابی دو میزبان باقی‌اند. |
 | M4 · چند peer و چند تونل | منتظر M3. معیار پذیرش، دو peer و دست‌کم سه تونل با آزمون استقلال stop، delete و upgrade، و تحویل ماندگار اختیار نوشتن از نصب قدیمی است. |
 | M5 · WSS | منتظر M4. معیار پذیرش، اعتبارسنجی گواهی، payload واقعی و reconnect با باینری بسته‌بندی‌شده در هر دو معماری است. |
 | M6 · Link Lab | Quick و Extended باید از scan و calibration فعلی استفاده کنند و بودجهٔ مشترک، نتیجهٔ ناقص و بازپخش شواهد را پوشش دهند. |
@@ -17,6 +19,8 @@
 | M8 · عملیات و انتشار | TUI چندتونلی، اعلان رخدادها، runbook، rollback کامل بسته و آزمون پایداری هفت‌روزه باقی‌اند. |
 
 این شاخه یک checkpoint توسعه است. راه‌اندازی و ادارهٔ نصب موجود همچنان از CLI و writer قدیمی استفاده می‌کند. ساخت بستهٔ محلی با `deploy/package-release` یک بستهٔ آزمایشگاهی می‌سازد. نصب، ارتقا و آزمون محصول در کانتینر ایزوله انجام شده‌اند و پذیرش میدانی و انتشار نسخهٔ جدید باقی‌اند.
+
+گزارش M3a و M3b بر اساس کد و آزمون‌های worktree توسعه است. کد این دو مرحله فعلاً در همان worktree نگهداری می‌شود. بازتولید آزمون‌ها به checkout دارای پیاده‌سازی و اسکریپت‌های همان مرحله نیاز دارد.
 
 ## بررسی یک نصب موجود
 
@@ -45,6 +49,173 @@ cp examples/agent.json examples/frpc-*.toml "$fixture/foreign/"
 go run ./cmd/neo-tunnel migration inspect \
   --iran-dir "$fixture/iran" --peer-dir "$fixture/foreign" --json
 ```
+
+## اجرای محلی M3a
+
+روی میزبان آزمایشگاهی Linux با systemd، cgroup v2، شناسهٔ ماندگار ماشین و دسترسی root، با ایجاد فایل مالکیت محلی زیر مسیر `local` فعال می‌شود. باینری‌ها باید فایل اجرایی متعلق به root باشند و مسیرهایشان از symlink یا پوشهٔ قابل‌نوشتن برای دیگران عبور نکند. SHA-256 را از باینری‌های تأییدشدهٔ همان معماری بگیرید. در آزمایشگاه از FRP 0.72.0 و HAProxy 3.4.7 استفاده شد.
+
+نمونهٔ `/etc/neo-tunnel-local/inventory.json` با مسیرهای نمونه و جای‌خالی برای digestها
+
+```json
+{
+  "version": 1,
+  "server_id": "iran-lab",
+  "frps": {"path": "/usr/local/libexec/neo-tunnel/frps", "sha256": "<sha256>"},
+  "haproxy": {"path": "/usr/local/libexec/neo-tunnel/haproxy", "sha256": "<sha256>"},
+  "protected_listeners": [{
+    "purpose": "legacy-ingress",
+    "listener": {"namespace": "host", "address": "0.0.0.0", "protocol": "tcp", "port": 16443}
+  }]
+}
+```
+
+`protected_listeners` اختیاری است. listenerهای رزروشدهٔ نصب قدیمی را در آن وارد کنید، از جمله listenerهایی که فعلاً فعال نیستند. kernel برای تشخیص listenerهای زنده، از جمله bind خارجی هم‌پوشان، جداگانه بررسی می‌شود. journal و artifactها در `/var/lib/neo-tunnel-local` ذخیره می‌شوند. unitهای اختصاصی با پیشوند `neo-m3a-` در systemd ثبت می‌شوند و پس از راه‌اندازی مجدد میزبان خودکار بالا می‌آیند. سرویس‌ها با کاربر پویا اجرا می‌شوند و هر کدام فقط فایل تنظیم خودش را با mount خواندنی دریافت می‌کند. مسیرهای داده، unitها و route map نصب legacy در جریان عملیات این فرمان ویرایش نمی‌شوند. [راهنمای systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
+
+نمونهٔ manifest نسل اول را با توکن مخصوص همان peer در یک فایل خصوصی ذخیره کنید. `control` باید IPv4 مشخص و قابل‌دسترسی از peer باشد. `ingress` و پورت backend در این نمونه محلی‌اند. هر سه پورت TCP باید دست‌کم ۱۰۲۴ باشند. peer باید با TLS و همین توکن به `control` متصل شود و یک TCP proxy با `remotePort` برابر `proxy_port` به برنامهٔ خود بدهد. در این برش هویت peer از طریق RPC یا گواهی اختصاصی provisioning بررسی نشده است. [مرجع تنظیمات FRP](https://gofrp.org/en/docs/reference/server-configures/)
+
+```json
+{
+  "version": 1,
+  "request_id": "lab-create-1",
+  "owner_id": "lab-a",
+  "generation": 1,
+  "control": "192.0.2.10:20000",
+  "ingress": "127.0.0.1:20001",
+  "proxy_port": 20002,
+  "token": "replace-with-fixture-token"
+}
+```
+
+```sh
+sudo neo-tunnel local plan --manifest instance.json > plan.json
+sudo neo-tunnel local apply --manifest instance.json --plan plan.json
+sudo neo-tunnel local inspect --request lab-create-1
+sudo neo-tunnel local resume --request lab-create-1
+```
+
+- `plan` تنظیمات تولیدشده را با باینری‌های pinned بررسی می‌کند و پیش‌نمایش JSON بدون توکن می‌دهد. `apply` تطابق با پیش‌نمایش را بررسی می‌کند و پس از اعتبارسنجی، artifact و رزرو را پیش از اولین start ثبت می‌کند. تکرار درخواست با همان plan از همان receipt استفاده می‌کند. تغییر محتوای همان درخواست یا generation بزرگ‌تر از یک رد می‌شود.
+- `stage` مرحلهٔ ثبت‌شدهٔ journal است. `observation` شواهد زنده را بیان می‌کند. `Present` یعنی هر دو unit و invocation و باینری‌هایشان تأیید شده‌اند، محتوای config روی دیسک و در mount فرایند مطابق artifact است و مالک هر سه socket با cgroup و FD همان فرایند تطبیق دارد. رسیدن payload به برنامهٔ peer را جداگانه با آزمون انتها‌به‌انتها بررسی کنید.
+- `FencedAbsent` به mask ماندگار هر دو unit، نبود لینک راه‌اندازی خودکار، job، فرایند و listener منطبق نیاز دارد. یک unit نیمه‌فعال، job معلق، تغییر artifact یا سوکتی با مالک نامعلوم نتیجهٔ `Unverified` دارد. `resume` ابتدا inspect می‌کند و فقط در صورت امکان همان فعال‌سازی را ادامه می‌دهد. اگر اثر تأیید نشود، رزروها حفظ می‌شوند.
+- `Applying` همراه با `Present` تا ثبت durable نتیجهٔ `OutcomeUnknown` دارد. `Applied` و `Reverted` از ترکیب stage و شواهد گزارش می‌شوند. اگر شواهد نصب قبلاً Applied دیگر قابل تأیید نباشند، stage تاریخی حفظ می‌شود و نتیجهٔ مشاهدهٔ فعلی `OutcomeUnknown` است. `apply` و `resume` در وضعیت نامعلوم با کد خروج غیرصفر پایان می‌یابند.
+
+### بازتولید آزمایش M3a
+
+`tests/m3a_lab.py` دو کانتینر systemd روی شبکهٔ داخلی Docker ایجاد می‌کند. فرایند مدیر با `SIGKILL` از بیرون قطع می‌شود و فرایند بعدی فقط از state ماندگار و runtime برای بازیابی استفاده می‌کند. برای اجرای مثال، `FRP_DIR` و `HAPROXY_BIN` را روی باینری‌های محلی تأییدشدهٔ معماری انتخابی بگذارید. اسکریپت ساخت بسته در بخش بعد منبع تهیهٔ این باینری‌هاست.
+
+```sh
+make linux
+arch=arm64  # or amd64 on a Docker host that can execute linux/amd64
+fixture="$PWD/build/lab/$arch"
+mkdir -p "$fixture"
+install -m 755 "build/linux-$arch/neo-tunnel" "$FRP_DIR/frps" "$FRP_DIR/frpc" "$fixture/"
+install -m 755 "$HAPROXY_BIN" "$fixture/haproxy"
+docker build --platform "linux/$arch" -t "neo-m3a-systemd:$arch" -f tests/Systemd.Dockerfile tests
+python3 tests/m3a_lab.py --image "neo-m3a-systemd:$arch" --fixture "$fixture" --platform "linux/$arch"
+```
+
+در اجرای arm64، هر سه قطع اصلی و یک start job واقعاً معلق به `Applied/Present` رسیدند و payload به برنامهٔ peer رسید. شمار زیر تعداد unitهای فعال نمونهٔ هدف است. هر نمونهٔ کامل یک frps و یک HAProxy دارد. شمار نمونه‌ها و PIDهای مالک در خروجی JSON آزمون نیز ثبت می‌شود.
+
+| نقطهٔ قطع | وضعیت پیش از resume | unitهای فعال هدف | مالک listenerها پس از resume |
+| --- | --- | --- | --- |
+| پس از ثبت intent | `Applying / Unverified` | ۰ به ۲ | carrier و proxy با frps، ingress با HAProxy |
+| فقط frps شروع شده | `Applying / Unverified` | ۱ به ۲ | frps حفظ شد و HAProxy همان نمونه بالا آمد |
+| هر دو engine شروع شده‌اند، قبل از ثبت نتیجه | `Applying / Present` | ۲ به ۲ | هر دو PID و socketهایشان حفظ شدند |
+| start job زندهٔ systemd | `Applying / Unverified` | ۰ ← ۲ پس از رفع انتظار | تا اتمام job هر سه رزرو حفظ شدند |
+
+تکرار درخواست همسان، رد محتوای متفاوت، دو apply و دو resume هم‌زمان، رد نسل دوم بدون تغییر snapshot، bind خارجی، تغییر artifact و اثبات `FencedAbsent` با mask ماندگار پوشش داده شدند. HAProxy با نام legacy و route map آن حفظ شدند و همان نشست TCP غیرهدف پیش و پس از عملیات پاسخ گرفت. پس از restart محیط systemd، فرایند تازه stage و شواهد را دوباره تشخیص داد و payload با invocationهای تازه عبور کرد. این restart در کانتینر با filesystem ماندگار اجرا شد.
+
+| آزمون | Linux arm64 | Linux amd64 |
+| --- | --- | --- |
+| Cross-build | موفق | موفق |
+| اجرای انتها‌به‌انتها با systemd | موفق | اجرا نشد. Docker این میزبان در اجرای amd64 خطای `exec format error` داد. |
+
+دامنهٔ M3a ایجاد اولیهٔ TCP در یک سمت است. کاربرد این مسیر برای cutover یا جایگزینی generation Applied به ادامهٔ M3 موکول شده است.
+
+## رزرو احرازشدهٔ راه دور M3b
+
+کنترل‌کنندهٔ ایران با `neo-tunnel remote` به یک agent از پیش معرفی‌شده وصل می‌شود. transport همان listener مدیریتی mTLS عامل است. فعال‌سازی API جدید به تعریف `remote_provisioning` در تنظیم محلی agent نیاز دارد. APIهای `/v1` و فرمان `neo-tunnel local` مسیرهای موجود خود را دارند.
+
+| RPC | درخواست | نتیجهٔ موفق |
+| --- | --- | --- |
+| `GET /v2/provision/capabilities` | بدون body | نسخهٔ ۲، هویت peer و کنترل‌کننده، عملیات مجاز و revision کنونی Store |
+| `POST /v2/provision/prepare` | `target`، `plan` و `plan_digest` | هویت دو طرف، عملیات با stage برابر `Reserved` و receipt شامل request ID، digest، revision و fence، همراه با claimهای ثبت‌شده |
+| `POST /v2/provision/inspect` | `target`، `request_id` و `plan_digest` | همان شواهد رزرو پس از تأیید دوام Store |
+
+`target` زوج `server_id` و `incarnation` است. `request_not_found` فقط نبود رکورد در زمان مشاهده را گزارش می‌کند. `resume` اگر همین پاسخ را از peer احرازشده بگیرد، دقیقاً همان intent ثبت‌شده را دوباره به `Prepare` می‌فرستد. خطاهای `wrong_target`، `plan_digest_mismatch`، `request_mismatch`، `stale_revision`، `owner_busy`، `stale_generation` و `port_conflict` بدون رزرو تازه برمی‌گردند. درخواست همسان receipt قبلی را نگه می‌دارد. `Prepare` برای اجرای engine یا تغییر route فراخوانی ندارد.
+
+### اعتماد و journal
+
+گواهی‌ها، CA و کلیدهای هر نقش را در کنسول دو میزبان معرفی کنید. fingerprint از SHA-256 کل گواهی leaf به فرمت DER به دست می‌آید. Agent زنجیرهٔ گواهی client را با CA مدیریتی تأیید می‌کند و fingerprint leaf تأییدشده را به زوج هویت کنترل‌کننده و فهرست `allow` مقید می‌کند. Controller زنجیره، نام مقصد در SAN و fingerprint leaf سرور را بررسی می‌کند و هویت‌های پاسخ را با تنظیم خودش تطبیق می‌دهد. `server_id` ارسالی تنها برای تطبیق scope درخواست استفاده می‌شود. redirect، proxy محیط و fallback مسیرهای قدیمی در این کلاینت به کار نمی‌روند.
+
+این فیلد را به تنظیم موجود agent اضافه کنید و فایل‌های اعتماد را با مجوزهای سرویس خودش نصب کنید.
+
+```json
+{
+  "remote_provisioning": {
+    "node": {"server_id": "peer-lab", "incarnation": "peer-02"},
+    "controller": {
+      "node": {"server_id": "iran-lab", "incarnation": "iran-01"},
+      "certificate_sha256": "<controller leaf DER SHA-256>"
+    },
+    "allow": ["capabilities", "prepare", "inspect"]
+  }
+}
+```
+
+نمونهٔ تنظیم جداگانهٔ CLI کنترل‌کننده
+
+```json
+{
+  "node": {"server_id": "iran-lab", "incarnation": "iran-01"},
+  "peer": {
+    "node": {"server_id": "peer-lab", "incarnation": "peer-02"},
+    "certificate_sha256": "<peer leaf DER SHA-256>"
+  },
+  "endpoint": "https://peer-lab.example:18444",
+  "state_dir": "/var/lib/neo-tunnel-remote-controller",
+  "identity": {
+    "cert": "/etc/neo-tunnel/secrets/controller.crt",
+    "key": "/etc/neo-tunnel/secrets/controller.key",
+    "ca": "/etc/neo-tunnel/secrets/management-ca.crt"
+  }
+}
+```
+
+fingerprint را در کنسول محلی از گواهی طرف مقابل بگیرید. در plan مقصد peer، `expected_revision` را از Capabilities و `request_id` را از عملیات خودتان تعیین کنید. plan شامل `server_id`، `owner_id`، `generation`، `artifact_digest` و `claims` نیز هست. `remote digest` digest پایدار این plan را پیش از ارسال محاسبه می‌کند.
+
+```sh
+openssl x509 -in peer.crt -outform DER | openssl dgst -sha256
+neo-tunnel remote capabilities --config controller.json
+digest=$(neo-tunnel remote digest --plan peer-plan.json)
+neo-tunnel remote prepare --config controller.json --plan peer-plan.json --digest "$digest"
+neo-tunnel remote status --config controller.json --request example-request
+neo-tunnel remote resume --config controller.json --request example-request
+```
+
+روی controller، request کامل، هویت و pin دو سر و وضعیت `Unknown` پیش از اولین RPC به‌صورت durable ثبت می‌شوند. `status` بدون RPC journal محلی را می‌خواند. timeout یا پاسخ نامعتبر intent را در `Unknown` نگه می‌دارد. `Prepared` فقط بعد از تطبیق هویت، stage، نسل، claimها و receipt و ثبت durable آن گزارش می‌شود. قفل journal فقط در عملیات محلی فایل نگه داشته می‌شود. روی peer، Store زیر `$AGENT_STATE_DIR/remote-provision` و فایل binding دو نصب نگهداری می‌شوند. استفاده از همان state با incarnation متفاوت رد می‌شود. در M3b، Store صرفاً journal رزروهای کنترل‌کننده است و موجودی listenerهای legacy و runtime را جمع نمی‌کند.
+
+### شواهد و فرمان آزمایش
+
+اسکریپت روی دو کانتینر systemd در شبکهٔ داخلی Docker اجرا می‌شود. گواهی‌های fixture در هر اجرا تازه‌اند. از همان fixture و image مرحلهٔ M3a استفاده کنید.
+
+```sh
+make linux
+arch=arm64
+fixture="$PWD/build/lab/$arch"
+install -m 755 "build/linux-$arch/neo-tunnel" "$fixture/neo-tunnel"
+python3 tests/m3b_lab.py --image "neo-m3a-systemd:$arch" --fixture "$fixture" --platform "linux/$arch"
+python3 tests/m3a_lab.py --image "neo-m3a-systemd:$arch" --fixture "$fixture" --platform "linux/$arch"
+```
+
+روی arm64، relay آزمایشگاهی پس از handshake انتها‌به‌انتها بایت‌های پاسخ را قطع کرد. peer پیش از timeout عملیات `ack-lost` را با revision و fence برابر ۱ و یک مجموعه claim روی دیسک داشت. controller در `Unknown` ماند. پس از `SIGKILL` عامل و اجرای دو فرایند تازه، اجازهٔ `Prepare` روی peer موقتاً برداشته شد. فقط `Inspect` همان receipt و claim را بازیابی کرد و snapshot peer بدون تغییر ماند. بازپخش بعدی از یک journal تازه همان receipt سرور را گرفت. گواهی CA-معتبر متعلق به طرف دیگر، incarnation قدیمی، digest تغییریافته، request ID با plan متفاوت و رزروهای هم‌پوشان آزمایش شدند. یک نشست TCP از مسیر HAProxy و FRP در تمام فازها برقرار ماند. آزمون M3a نیز دوباره اجرا شد.
+
+| آزمون M3b | Linux arm64 | Linux amd64 |
+| --- | --- | --- |
+| Cross-build | موفق | موفق |
+| آزمایش دو میزبان با systemd | موفق | اجرا نشد. ساخت image و اجرای باینری در Docker میزبان با `exec format error` متوقف شد. |
+| regression آزمایش M3a | موفق | اجرا نشد. همان مانع اجرای amd64 برقرار بود. |
+
+برای remote Activate، binding receipt رزرو به intent فعال‌سازی، inventory مشترک و بررسی مالکیت واقعی اثر روی peer، بازیابی job نیمه‌تمام و compensation امن باقی‌اند. مسیر کنسول به اعتماد کلید امضا، بسته و receipt قابل‌انتقال و replay-safe، و تمرین دو میزبان هنگام قطع کامل مسیر مدیریت نیاز دارد. تغییر incarnation یا pin برای journalهای موجود به رویهٔ کنسولی نیاز دارد.
 
 ## بازتولید اعتبارسنجی
 
