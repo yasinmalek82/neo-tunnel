@@ -152,6 +152,85 @@ func TestEnrollmentEndpointIssuesAndConsumesCredentials(t *testing.T) {
 	if got := request(payload).Code; got != 401 {
 		t.Fatalf("replay returned %d", got)
 	}
+
+	makeGrant(time.Now().Add(time.Minute))
+	requestID := newID()
+	retry := func(current http.Handler, body []byte, bearer, id string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("POST", "https://iran.example.net/join", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Idempotency-Key", id)
+		result := httptest.NewRecorder()
+		current.ServeHTTP(result, req)
+		return result
+	}
+	first = retry(handler, payload, token, requestID)
+	if first.Code != 200 {
+		t.Fatalf("first keyed enrollment returned %d", first.Code)
+	}
+	restarted := enrollmentHandler(admin, site)
+	replay := retry(restarted, payload, token, requestID)
+	if replay.Code != 200 || replay.Body.String() != first.Body.String() {
+		t.Fatalf("replay after restart returned %d or changed the issued credentials", replay.Code)
+	}
+	if got := retry(restarted, payload, randomToken(), requestID).Code; got != 401 {
+		t.Fatalf("replay with the wrong token returned %d", got)
+	}
+	if got := retry(restarted, payload, token, newID()).Code; got != 401 {
+		t.Fatalf("replay with a different request ID returned %d", got)
+	}
+	newCSR, _, err := makeCSR()
+	if err != nil {
+		t.Fatal(err)
+	}
+	different, err := json.Marshal(enrollmentRequest{FRP: newCSR, Agent: csr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := retry(restarted, different, token, requestID).Code; got != 401 {
+		t.Fatalf("replay with a different CSR returned %d", got)
+	}
+	if raw, err := os.ReadFile(path); err != nil || bytes.Contains(raw, []byte("fixture")) {
+		t.Fatalf("grant unexpectedly cached FRP tokens or is unreadable: %v", err)
+	}
+	var saved enrollmentGrant
+	if err := readJSON(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Expires = time.Now().Add(-time.Minute)
+	if err := atomicJSON(path, saved); err != nil {
+		t.Fatal(err)
+	}
+	if got := retry(restarted, payload, token, requestID).Code; got != 401 {
+		t.Fatalf("expired keyed replay returned %d", got)
+	}
+}
+
+func TestStageJoinReusesPersistedKeysAndCSRs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "foreign-join.json")
+	token := randomToken()
+	link := "neo-tunnel://iran.example.net:17005/join?token=" + token + "&pin=" + randomToken()
+	first, err := stageJoin(path, link, pendingJoin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(raw, []byte(token)) {
+		t.Fatal("staged join is unavailable or persisted the bearer token")
+	}
+	var disk pendingJoin
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := stageJoin(path, link+"\n", disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry.RequestID == "" || retry.RequestID != first.RequestID ||
+		!bytes.Equal(retry.FRPKey, first.FRPKey) || !bytes.Equal(retry.AgentKey, first.AgentKey) ||
+		csrDigest(*retry.Request) != csrDigest(*first.Request) {
+		t.Fatal("restarted join changed its keys, CSRs or request ID")
+	}
 }
 
 func TestPilotAutomaticallyStartsOnceWhenPathIsReady(t *testing.T) {

@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"neo-tunnel/internal/durable"
 )
 
 const configHome = "/etc/neo-tunnel"
@@ -100,8 +102,15 @@ func runSetup(ctx context.Context, command string, args []string) error {
 			if err != nil {
 				return err
 			}
-			pending, err = prepareJoin(ctx, string(raw))
+			pending, err = stageJoin(path, string(raw), pending)
 			if err != nil {
+				return err
+			}
+			pending.Reply, err = enroll(ctx, string(raw), *pending.Request, pending.RequestID)
+			if err != nil {
+				return err
+			}
+			if err := pending.Reply.Site.validate(); err != nil {
 				return err
 			}
 			if err := atomicJSON(path, pending); err != nil {
@@ -666,9 +675,12 @@ func issueLink(ctx context.Context) error {
 }
 
 type pendingJoin struct {
-	Reply    enrollmentReply `json:"reply"`
-	FRPKey   []byte          `json:"frp_private_key"`
-	AgentKey []byte          `json:"agent_private_key"`
+	Reply      enrollmentReply    `json:"reply"`
+	FRPKey     []byte             `json:"frp_private_key"`
+	AgentKey   []byte             `json:"agent_private_key"`
+	Request    *enrollmentRequest `json:"request,omitempty"`
+	RequestID  string             `json:"request_id,omitempty"`
+	LinkDigest string             `json:"link_sha256,omitempty"`
 }
 
 func makeCSR() ([]byte, []byte, error) {
@@ -680,7 +692,22 @@ func makeCSR() ([]byte, []byte, error) {
 	return csr, pem, err
 }
 
-func prepareJoin(ctx context.Context, link string) (pendingJoin, error) {
+func stageJoin(path, link string, pending pendingJoin) (pendingJoin, error) {
+	parsed, _, _, err := parseEnrollmentLink(link)
+	if err != nil {
+		return pendingJoin{}, err
+	}
+	parsed.RawQuery = parsed.Query().Encode()
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(parsed.String())))
+	if pending.LinkDigest == digest {
+		if pending.Request == nil || pending.RequestID == "" || len(pending.FRPKey) == 0 || len(pending.AgentKey) == 0 {
+			return pendingJoin{}, errors.New("saved enrollment request is incomplete")
+		}
+		if err := durable.ConfirmReplacement(filepath.Dir(path)); err != nil {
+			return pendingJoin{}, err
+		}
+		return pending, nil
+	}
 	frp, frpKey, err := makeCSR()
 	if err != nil {
 		return pendingJoin{}, err
@@ -689,14 +716,14 @@ func prepareJoin(ctx context.Context, link string) (pendingJoin, error) {
 	if err != nil {
 		return pendingJoin{}, err
 	}
-	reply, err := enroll(ctx, link, enrollmentRequest{FRP: frp, Agent: agent})
-	if err != nil {
+	pending = pendingJoin{
+		FRPKey: frpKey, AgentKey: agentKey, Request: &enrollmentRequest{FRP: frp, Agent: agent},
+		RequestID: newID(), LinkDigest: digest,
+	}
+	if err := atomicJSON(path, pending); err != nil {
 		return pendingJoin{}, err
 	}
-	if err := reply.Site.validate(); err != nil {
-		return pendingJoin{}, err
-	}
-	return pendingJoin{Reply: reply, FRPKey: frpKey, AgentKey: agentKey}, nil
+	return pending, nil
 }
 
 func installForeign(ctx context.Context, p pendingJoin) error {

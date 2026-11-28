@@ -2,6 +2,8 @@
 
 یک تانل Reverse با مسیر اصلی TCP/TLS، پشتیبان QUIC و ورودی ثابت TCP در ایران. منو و پیام‌های ترمینال انگلیسی‌اند. داشبورد خصوصی به فارسی نمایش داده می‌شود.
 
+پیشرفت توسعهٔ چندسرور و چندتونل، محدودیت‌ها و دستور بازتولید آزمون‌ها در [گزارش مراحل توسعه](docs/multitunnel.md) ثبت شده است. فرمان نصب سریع به نسخهٔ منتشرشدهٔ `v0.2.2` اشاره می‌کند.
+
 ## نصب سریع
 
 این خط را در ترمینال سرور ایران اجرا کنید. نصاب منوی راه‌اندازی را باز می‌کند.
@@ -69,7 +71,7 @@ make test vet linux
 make build
 ```
 
-خروجی‌های `neo-tunnel` و `backhaul-probe` برای Linux amd64 و arm64 در `build/linux-*` قرار می‌گیرند. ابزار با Go 1.26 ساخته می‌شود و وابستگی Go خارج از کتابخانهٔ استاندارد ندارد.
+خروجی‌های `neo-tunnel` و `backhaul-probe` برای Linux amd64 و arm64 در `build/linux-*` قرار می‌گیرند. ابزار با Go 1.26 ساخته می‌شود. فرمان بررسی مهاجرت برای خواندن تنظیمات FRP از parser استاندارد TOML استفاده می‌کند.
 
 ```sh
 neo-tunnel status --json
@@ -78,7 +80,18 @@ neo-tunnel apply PROPOSAL_ID
 neo-tunnel rollback
 ```
 
-فرمان‌های مدیریتی نصب systemd را با کاربر سرویس اجرا کنید، برای مثال `sudo -u neo neo-tunnel status --json`. مسیر پیش‌فرض تنظیم کنترل‌کننده `/etc/neo-tunnel/controller.json` است. همهٔ فرمان‌ها `--config FILE` می‌پذیرند. `watch` روی ایران بازیابی عملیات ناتمام، ثبت تغییر سلامت، مشاهدهٔ پس از اعمال و تعویض مبتنی بر شواهد تکرارشده را انجام می‌دهد. برای دریافت خروجی ماشینی به فرمان‌های مدیریتی `--json` بدهید.
+فرمان‌های مدیریتی نصب systemd را با کاربر سرویس اجرا کنید، برای مثال `sudo -u neo neo-tunnel status --json`. مسیر پیش‌فرض تنظیم کنترل‌کننده `/etc/neo-tunnel/controller.json` است و فرمان‌های کنترل‌کننده `--config FILE` می‌پذیرند. `watch` روی ایران بازیابی عملیات ناتمام، ثبت تغییر سلامت، مشاهدهٔ پس از اعمال و تعویض مبتنی بر شواهد تکرارشده را انجام می‌دهد. برای دریافت خروجی ماشینی به فرمان‌های مدیریتی `--json` بدهید.
+
+برای بررسی خواندنی یک نصب قدیمی روی ایران اجرا کنید:
+
+```sh
+sudo neo-tunnel migration inspect --json
+neo-tunnel migration inspect --iran-dir ./iran --peer-dir ./foreign --json
+```
+
+در حالت آفلاین، پوشهٔ ایران فایل‌های `controller.json`، `agent.json`، `frps-*.toml`، `haproxy.cfg` و `route.map` را دارد. در صورت وجود، `state.json`، `site.json` و `udp.json` را هم قرار دهید. پوشهٔ خارج شامل `agent.json` و `frpc-*.toml` است. خروجی `systemctl list-unit-files --no-legend 'neo-*.service' neo.slice` را می‌توان در `unit-files.txt` هر میزبان گذاشت. برای شناسهٔ مبتنی بر هویت، fingerprint عمومی SHA-256 از DER کلید عمومی گواهی agent را در `agent-spki.sha256` قرار دهید. برای Naive، فایل‌های Caddy و تنظیمات listener بدون credential را از نمونه‌ها بردارید. کلید خصوصی، فایل توکن و دادهٔ enrollment را کپی نکنید.
+
+گزارش، listenerهای پیکربندی‌شده، واحدها، مسیر ترجیحی روی دیسک، referenceهای گواهی و علت‌های تعویق adoption را نشان می‌دهد. بررسی آفلاین اختیار مدیریت میزبان یا صحت map در runtime را تأیید نمی‌کند.
 
 ## نصب دستی روی پورت آزمایشی
 

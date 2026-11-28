@@ -156,9 +156,13 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "neo-tunnel [status|first-check|telegram|pilot|dashboard|setup-iran|issue-link|join|ingress|enable-udp|calibrate [profile]|apply <proposal-id>|rollback|watch|agent] [--config FILE] [--json]")
 	fmt.Fprintln(os.Stderr, "neo-tunnel uninstall")
 	fmt.Fprintln(os.Stderr, "neo-tunnel paths|scan|select PATH VERSION|auto on|off [--config FILE] [--json]")
+	fmt.Fprintln(os.Stderr, "neo-tunnel migration inspect [--iran-dir DIR] [--peer-dir DIR] [--json]")
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "migration" {
+		return runMigration(ctx, args[1:], os.Stdout)
+	}
 	configPath := ""
 	useJSON := false
 	var position []string
