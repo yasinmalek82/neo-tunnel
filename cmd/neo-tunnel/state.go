@@ -24,14 +24,15 @@ type Operation struct {
 }
 
 type State struct {
-	Retiring    string       `json:"retiring,omitempty"`
-	Parked      string       `json:"parked,omitempty"`
-	DrainAfter  time.Time    `json:"drain_after,omitempty"`
-	Observation *Observation `json:"observation,omitempty"`
-	Active      Version      `json:"active"`
-	Previous    *Version     `json:"previous"`
-	Pending     *Operation   `json:"pending,omitempty"`
-	LastOutcome string       `json:"last_outcome,omitempty"`
+	AutoPreference *bool        `json:"auto_preference,omitempty"`
+	Retiring       string       `json:"retiring,omitempty"`
+	Parked         string       `json:"parked,omitempty"`
+	DrainAfter     time.Time    `json:"drain_after,omitempty"`
+	Observation    *Observation `json:"observation,omitempty"`
+	Active         Version      `json:"active"`
+	Previous       *Version     `json:"previous"`
+	Pending        *Operation   `json:"pending,omitempty"`
+	LastOutcome    string       `json:"last_outcome,omitempty"`
 }
 
 type Observation struct {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -82,6 +84,10 @@ func validateAddress(addr string) error {
 }
 
 func canaryHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == canary.SpeedPath {
+		speedTransfer(w, r)
+		return
+	}
 	if r.URL.Path == "/transfer" {
 		transfer(w, r)
 		return
@@ -98,6 +104,32 @@ func canaryHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, readyBody)
+}
+
+func speedTransfer(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	switch r.Method {
+	case http.MethodGet:
+		payload := make([]byte, canary.SpeedBytes)
+		rand.Read(payload)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(canary.SpeedBytes))
+		_, _ = w.Write(payload)
+	case http.MethodPut:
+		if r.ContentLength != canary.SpeedBytes {
+			http.Error(w, "invalid transfer size", http.StatusRequestEntityTooLarge)
+			return
+		}
+		n, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, canary.SpeedBytes))
+		if err != nil || n != canary.SpeedBytes {
+			http.Error(w, "incomplete transfer", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.Header().Set("Allow", "GET, PUT")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func transfer(w http.ResponseWriter, r *http.Request) {

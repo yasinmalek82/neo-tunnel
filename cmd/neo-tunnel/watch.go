@@ -67,7 +67,7 @@ func eligibleAutomatic(now time.Time, s State, proposals []Proposal) *Proposal {
 }
 
 func (c *controller) evaluatePreference(ctx context.Context, s *State) error {
-	if !c.config.AutoPrefer || s.Observation != nil {
+	if !c.automatic(*s) || s.Observation != nil {
 		return nil
 	}
 	paths, err := filepath.Glob(filepath.Join(c.config.StateDir, "proposal-*.json"))
@@ -90,6 +90,81 @@ func (c *controller) evaluatePreference(ctx context.Context, s *State) error {
 		return nil
 	}
 	return c.switchRoute(ctx, s, p.Target, p.ID, "automatic")
+}
+
+type qualityTracker struct {
+	version string
+	target  string
+	samples int
+	last    time.Time
+}
+
+func (q *qualityTracker) observe(now time.Time, active Version, timings map[string]time.Duration) string {
+	if q.version != active.ID || now.Sub(q.last) > 4*cadence {
+		*q = qualityTracker{version: active.ID}
+	}
+	q.last = now
+	target := ""
+	current, sampled := timings[active.Profile]
+	if sampled && now.Sub(active.Activated) >= 5*time.Minute {
+		for id, alternate := range timings {
+			if id != active.Profile && alternate > 0 &&
+				(current == 0 || (current >= 2*alternate && current-alternate >= 100*time.Millisecond)) &&
+				(target == "" || alternate < timings[target]) {
+				target = id
+			}
+		}
+	}
+	if target == "" || target != q.target {
+		q.samples = 0
+	}
+	q.target = target
+	if target == "" {
+		return ""
+	}
+	q.samples++
+	if q.samples >= 3 {
+		q.samples = 0
+		return target
+	}
+	return ""
+}
+
+func (c *controller) watchQuality(ctx context.Context, s *State, q *qualityTracker, health map[string]Health) error {
+	// HAProxy handles failed routes itself. Measure degradation while both permanent paths are up.
+	if !c.automatic(*s) || s.Pending != nil || s.Observation != nil || s.Retiring != "" ||
+		c.config.Profiles[s.Active.Profile].Staged || !health[s.Active.Profile].ready() {
+		*q = qualityTracker{}
+		return nil
+	}
+	type sample struct {
+		id  string
+		rtt time.Duration
+	}
+	samples := make(chan sample, len(c.config.Profiles))
+	count := 0
+	for id, p := range c.config.Profiles {
+		if p.Staged || id == s.Parked || !health[id].ready() {
+			continue
+		}
+		count++
+		go func() {
+			elapsed, err := c.pingPath(ctx, p)
+			if err != nil {
+				elapsed = 0
+			}
+			samples <- sample{id, elapsed}
+		}()
+	}
+	timings := make(map[string]time.Duration, count)
+	for range count {
+		result := <-samples
+		timings[result.id] = result.rtt
+	}
+	if target := q.observe(time.Now(), s.Active, timings); target != "" {
+		return c.switchRoute(ctx, s, target, newID(), qualitySwitch)
+	}
+	return nil
 }
 
 func (c *controller) maintain(ctx context.Context, s *State) error {

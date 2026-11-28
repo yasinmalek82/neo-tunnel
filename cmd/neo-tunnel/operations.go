@@ -62,7 +62,7 @@ func (c *controller) prepare(ctx context.Context, op Operation, provision bool) 
 			return err
 		}
 	}
-	if _, err := c.measure(ctx, readyProbeURL(p, "/readyz"), []byte("backhaul-ready-v1\n"), nil); err != nil {
+	if _, err := c.pingPath(ctx, p); err != nil {
 		return err
 	}
 	return c.service(ctx, op.Target)
@@ -95,8 +95,10 @@ func (c *controller) recover(ctx context.Context, s *State) error {
 			return err
 		}
 	}
-	// The lease also expires independently if a host cannot be contacted.
-	_ = c.operate(ctx, agentRequest{ID: op.ID, Action: "release"})
+	if !localPreference(op.Kind) {
+		// The lease also expires independently if a host cannot be contacted.
+		_ = c.operate(ctx, agentRequest{ID: op.ID, Action: "release"})
+	}
 	s.Pending = nil
 	s.LastOutcome = op.Kind + " finished without switching"
 	if err := c.save(*s); err != nil {
@@ -145,18 +147,46 @@ func (c *controller) rollback(ctx context.Context, s *State) error {
 	return c.switchRoute(ctx, s, s.Previous.Profile, newID(), "rollback")
 }
 
+const (
+	operatorSelection = "operator selection"
+	qualitySwitch     = "quality switch"
+)
+
+func localPreference(kind string) bool { return kind == operatorSelection || kind == qualitySwitch }
+
+func (c *controller) verifyRunningRoute(ctx context.Context, target string) error {
+	health, err := c.health(ctx)
+	if err != nil {
+		return err
+	}
+	if !health[target].ready() {
+		return errors.New("the selected path is no longer ready")
+	}
+	if _, err := c.pingPath(ctx, c.config.Profiles[target]); err != nil {
+		return err
+	}
+	return c.service(ctx, target)
+}
+
 func (c *controller) switchRoute(ctx context.Context, s *State, target, version, kind string) (err error) {
 	targetProfile, ok := c.config.Profiles[target]
 	if !ok || target == s.Active.Profile || (targetProfile.Staged && targetProfile.Replaces != s.Active.Profile) {
 		return errors.New("invalid target profile")
 	}
-	if kind != "rollback" && time.Since(s.Active.Activated) < 5*time.Minute {
+	local := localPreference(kind)
+	if local && (targetProfile.Staged || c.config.Profiles[s.Active.Profile].Staged || target == s.Parked || s.Retiring != "") {
+		return errors.New("the target must be a running permanent path with no retirement in progress")
+	}
+	if kind != "rollback" && kind != operatorSelection && time.Since(s.Active.Activated) < 5*time.Minute {
 		return errors.New("wait five minutes after the previous change")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 80*time.Second)
 	defer cancel()
-	pair := c.resourcePair(ctx)
-	if kind != "rollback" {
+	var pair [2]*Reading
+	if !local {
+		pair = c.resourcePair(ctx)
+	}
+	if !local && kind != "rollback" {
 		if err := admit(time.Now(), pair[0], pair[1]); err != nil {
 			return err
 		}
@@ -173,14 +203,21 @@ func (c *controller) switchRoute(ctx context.Context, s *State, target, version,
 			err = errors.Join(err, c.recover(finish, s))
 			return
 		}
-		_ = c.operate(finish, agentRequest{ID: op.ID, Action: "release"})
+		if !local {
+			_ = c.operate(finish, agentRequest{ID: op.ID, Action: "release"})
+		}
 	}()
-	if err = c.operate(ctx, agentRequest{ID: op.ID, Action: "claim"}); err != nil {
-		return err
-	}
-	provision := targetProfile.Staged || s.Parked == target
-	if err = c.prepare(ctx, op, provision); err != nil {
-		return err
+	if local {
+		if err = c.verifyRunningRoute(ctx, target); err != nil {
+			return err
+		}
+	} else {
+		if err = c.operate(ctx, agentRequest{ID: op.ID, Action: "claim"}); err != nil {
+			return err
+		}
+		if err = c.prepare(ctx, op, targetProfile.Staged || s.Parked == target); err != nil {
+			return err
+		}
 	}
 
 	op.Stage = "switching"

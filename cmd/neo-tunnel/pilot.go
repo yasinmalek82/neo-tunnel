@@ -378,16 +378,10 @@ func (c *controller) updateDashboard(ctx context.Context, prior dashboardSnapsho
 		return prior, err
 	}
 	next := dashboardSnapshot{At: at, Health: health, Preferred: s.Active.Profile, Iran: prior.Iran, Peer: prior.Peer, LastOutage: prior.LastOutage, LastRecovery: prior.LastRecovery}
-	if health[next.Preferred].ready() {
-		next.Selected = next.Preferred
-	}
+	next.Selected = c.selectedPath(s, health)
 	for _, id := range []string{"primary", "standby"} {
-		if health[id].ready() && id != next.Preferred && id != s.Parked {
-			if next.Selected == "" {
-				next.Selected = id
-			} else {
-				next.Standby = id
-			}
+		if health[id].ready() && id != next.Preferred && id != next.Selected && id != s.Parked {
+			next.Standby = id
 		}
 	}
 	if next.Selected == "" && prior.Selected != "" && len(health) > 0 {
