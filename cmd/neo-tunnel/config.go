@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"neo-tunnel/internal/provision"
 )
 
 type Identity struct {
@@ -25,13 +27,14 @@ type Identity struct {
 }
 
 type AgentConfig struct {
-	ProfileCgroups map[string]string `json:"profile_cgroups"`
-	Listen         string            `json:"listen"`
-	StateDir       string            `json:"state_dir"`
-	Identity       Identity          `json:"identity"`
-	ToolCgroup     string            `json:"tool_cgroup"`
-	WireInterface  string            `json:"wire_interface"`
-	Units          map[string]string `json:"units"`
+	RemoteProvisioning *provision.RemoteAgentConfig `json:"remote_provisioning,omitempty"`
+	ProfileCgroups     map[string]string            `json:"profile_cgroups"`
+	Listen             string                       `json:"listen"`
+	StateDir           string                       `json:"state_dir"`
+	Identity           Identity                     `json:"identity"`
+	ToolCgroup         string                       `json:"tool_cgroup"`
+	WireInterface      string                       `json:"wire_interface"`
+	Units              map[string]string            `json:"units"`
 }
 
 type Profile struct {

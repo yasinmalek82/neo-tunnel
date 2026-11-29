@@ -37,6 +37,12 @@ type Adapter interface {
 	Inspect(context.Context, Work) (Observation, error)
 }
 
+// A continuing adapter can safely repeat the same generation under an
+// executor lock, even if an earlier start is already queued.
+type continuingAdapter interface {
+	Continue(context.Context, Work) error
+}
+
 type Local struct {
 	Store   store.Store
 	Adapter Adapter
@@ -56,15 +62,18 @@ func (r Local) Resume(ctx context.Context, receipt store.Receipt) error {
 	if !found || operation.Receipt != receipt {
 		return store.ErrStaleFence
 	}
+	if operation.Stage != store.Reserved {
+		if err := r.Store.ConfirmOperation(ctx, operation); err != nil {
+			return err
+		}
+	}
+	if operation.Stage == store.Reverting {
+		return store.ErrStaleStage
+	}
 	if operation.Stage == store.Applied || operation.Stage == store.Reverted {
 		return nil
 	}
-	work := Work{Operation: operation}
-	for _, resource := range snapshot.Reservations {
-		if resource.RequestID == receipt.RequestID {
-			work.Reservations = append(work.Reservations, resource)
-		}
-	}
+	work := operationWork(snapshot, operation)
 	var activationError error
 	if operation.Stage == store.Reserved {
 		if err := r.Store.Advance(ctx, receipt, store.Reserved, store.Applying); err != nil {
@@ -74,6 +83,11 @@ func (r Local) Resume(ctx context.Context, receipt store.Receipt) error {
 		activationError = r.Adapter.Activate(ctx, work)
 	}
 	observation, inspectionError := r.Adapter.Inspect(ctx, work)
+	if adapter, ok := r.Adapter.(continuingAdapter); ok && operation.Stage != store.Reserved &&
+		inspectionError == nil && observation.State == Unverified {
+		activationError = adapter.Continue(ctx, work)
+		observation, inspectionError = r.Adapter.Inspect(ctx, work)
+	}
 	durableCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	stage := work.Operation.Stage
@@ -90,4 +104,14 @@ func (r Local) Resume(ctx context.Context, receipt store.Receipt) error {
 		err = r.Store.Advance(durableCtx, receipt, stage, store.OutcomeUnknown)
 	}
 	return errors.Join(ErrUnresolved, activationError, inspectionError, err)
+}
+
+func operationWork(snapshot store.Snapshot, operation store.Operation) Work {
+	work := Work{Operation: operation}
+	for _, resource := range snapshot.Reservations {
+		if resource.RequestID == operation.Receipt.RequestID {
+			work.Reservations = append(work.Reservations, resource)
+		}
+	}
+	return work
 }

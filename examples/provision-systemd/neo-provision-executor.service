@@ -1,0 +1,13 @@
+[Unit]
+Description=NEO Tunnel peer provisioning executor
+Requires=neo-provision-executor.socket
+After=neo-provision-executor.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/neo-tunnel provision-executor
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectHome=yes
+UMask=0077
+TimeoutStopSec=8s
