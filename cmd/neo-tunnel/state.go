@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"neo-tunnel/internal/durable"
 )
 
 type Version struct {
@@ -24,14 +26,15 @@ type Operation struct {
 }
 
 type State struct {
-	Retiring    string       `json:"retiring,omitempty"`
-	Parked      string       `json:"parked,omitempty"`
-	DrainAfter  time.Time    `json:"drain_after,omitempty"`
-	Observation *Observation `json:"observation,omitempty"`
-	Active      Version      `json:"active"`
-	Previous    *Version     `json:"previous"`
-	Pending     *Operation   `json:"pending,omitempty"`
-	LastOutcome string       `json:"last_outcome,omitempty"`
+	AutoPreference *bool        `json:"auto_preference,omitempty"`
+	Retiring       string       `json:"retiring,omitempty"`
+	Parked         string       `json:"parked,omitempty"`
+	DrainAfter     time.Time    `json:"drain_after,omitempty"`
+	Observation    *Observation `json:"observation,omitempty"`
+	Active         Version      `json:"active"`
+	Previous       *Version     `json:"previous"`
+	Pending        *Operation   `json:"pending,omitempty"`
+	LastOutcome    string       `json:"last_outcome,omitempty"`
 }
 
 type Observation struct {
@@ -60,33 +63,7 @@ func atomicJSON(path string, v any) error {
 }
 
 func atomicWrite(path string, data []byte, permissions os.FileMode) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".neo-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = f.Chmod(permissions); err == nil {
-		_, err = f.Write(data)
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	parent, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	return parent.Sync()
+	return durable.AtomicWrite(path, data, permissions)
 }
 
 func lock(dir string) (func(), error) {

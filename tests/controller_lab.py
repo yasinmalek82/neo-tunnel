@@ -139,7 +139,7 @@ def exercise(args, work, stack, peer, assigned):
     completed["candidate"]["p95_under_load_ms"] = 50
     proposal = work / "controller" / ("proposal-" + completed["id"] + ".json")
     proposal.write_text(json.dumps(completed))
-    from lab import app_sample, via_stream
+    from lab import app_sample, stop, via_stream, wait_for
     import socket
     with socket.create_connection(("127.0.0.1", assigned[16443]), timeout=10) as session, session.makefile("rb") as reader:
         assert via_stream(session, reader) == b"primary:lab-payload\n"
@@ -154,6 +154,50 @@ def exercise(args, work, stack, peer, assigned):
     stale = subprocess.run([*cli, "apply", completed["id"]], capture_output=True, text=True, cwd=work, timeout=5)
     assert stale.returncode != 0 and "stale" in stale.stderr, stale
     print("PASS apply, idempotent retry, session drain, rollback and rejection of old evidence", flush=True)
+
+    report = json.loads(checked([*cli, "scan"], work, timeout=55))
+    assert {row["id"] for row in report["paths"]} == {"primary", "standby"}, report
+    for row in report["paths"]:
+        assert row["successful_pings"] == 5 and row["successful_transfers"] == 6, report
+        assert row["download_mbps"] > 0 and row["upload_mbps"] > 0 and row["selectable"], report
+    with socket.create_connection(("127.0.0.1", assigned[16443]), timeout=10) as session, session.makefile("rb") as reader:
+        assert via_stream(session, reader) == b"primary:lab-payload\n"
+        state = json.loads(checked([*cli, "select", "standby", report["version"]], work))
+        assert app_sample(assigned[16443]) == b"standby:lab-payload\n"
+        assert via_stream(session, reader) == b"primary:lab-payload\n"
+    stale = subprocess.run([*cli, "select", "primary", report["version"]], capture_output=True, text=True, cwd=work, timeout=5)
+    assert stale.returncode != 0 and "refresh" in stale.stderr, stale
+    state = json.loads(checked([*cli, "select", "primary", state["active"]["id"]], work))
+    print("PASS ranked directional speed test and live route selection preserve the existing TCP stream", flush=True)
+
+    state_file = work / "controller" / "state.json"
+    state["active"]["activated"] = "2020-01-01T00:00:00Z"
+    state_file.write_text(json.dumps(state))
+    checked([*cli, "auto", "on"], work)
+    tc = ["ip", "netns", "exec", peer, "tc"]
+    checked([*tc, "qdisc", "add", "dev", "v-peer", "root", "handle", "1:", "prio"], work)
+    try:
+        checked([*tc, "qdisc", "add", "dev", "v-peer", "parent", "1:3", "netem", "delay", "220ms"], work)
+        checked([*tc, "filter", "add", "dev", "v-peer", "parent", "1:", "protocol", "ip", "prio", "1", "u32",
+                 "match", "ip", "dport", str(assigned[17000]), "0xffff", "flowid", "1:3"], work)
+        with socket.create_connection(("127.0.0.1", assigned[16443]), timeout=10) as session, session.makefile("rb") as reader:
+            assert via_stream(session, reader) == b"primary:lab-payload\n"
+            watcher = start(stack, work, "quality-watch", [*cli, "watch"])
+            try:
+                wait_for("quality switch changes persisted preference",
+                         lambda: json.loads(state_file.read_text()).get("last_outcome"), "quality switch committed",
+                         timeout=45)
+                assert app_sample(assigned[16443]) == b"standby:lab-payload\n"
+                assert via_stream(session, reader) == b"primary:lab-payload\n"
+            finally:
+                stop(watcher)
+    finally:
+        checked([*tc, "qdisc", "del", "dev", "v-peer", "root"], work)
+    checked([*cli, "auto", "off"], work)
+    report = json.loads(checked([*cli, "paths"], work))
+    assert not report["automatic"] and report["preferred"] == "standby", report
+    checked([*cli, "select", "primary", report["version"]], work)
+    print("PASS sustained TCP/TLS degradation promotes QUIC while the existing stream stays open", flush=True)
 
 
 if __name__ == "__main__":

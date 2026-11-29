@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -153,9 +154,30 @@ func printProposal(p Proposal) {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "neo-tunnel [status|first-check|telegram|pilot|dashboard|setup-iran|issue-link|join|ingress|enable-udp|calibrate [profile]|apply <proposal-id>|rollback|watch|agent] [--config FILE] [--json]")
+	fmt.Fprintln(os.Stderr, "neo-tunnel uninstall")
+	fmt.Fprintln(os.Stderr, "neo-tunnel remote [capabilities|digest|prepare|status|resume] (opt-in mTLS)")
+	fmt.Fprintln(os.Stderr, "neo-tunnel local [plan|apply|inspect|resume|peer-plan] (opt-in Linux/systemd)")
+	fmt.Fprintln(os.Stderr, "neo-tunnel tunnel-create [start|status|resume|abort] (opt-in Linux/systemd)")
+	fmt.Fprintln(os.Stderr, "neo-tunnel paths|scan|select PATH VERSION|auto on|off [--config FILE] [--json]")
+	fmt.Fprintln(os.Stderr, "neo-tunnel migration inspect [--iran-dir DIR] [--peer-dir DIR] [--json]")
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "tunnel-create" {
+		return runTunnelCreate(ctx, args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "provision-executor" {
+		return runPeerExecutor(ctx, args[1:])
+	}
+	if len(args) > 0 && args[0] == "remote" {
+		return runRemote(ctx, args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "local" {
+		return runLocal(ctx, args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "migration" {
+		return runMigration(ctx, args[1:], os.Stdout)
+	}
 	configPath := ""
 	useJSON := false
 	var position []string
@@ -185,6 +207,13 @@ func run(ctx context.Context, args []string) error {
 	}
 	command := position[0]
 	extra := position[1:]
+	if command == "uninstall" {
+		if len(extra) != 0 || configPath != "" || useJSON {
+			return errors.New("usage: neo-tunnel uninstall")
+		}
+		_, err := uninstall(ctx, bufio.NewReader(os.Stdin))
+		return err
+	}
 	if command == "pilot" || command == "dashboard" {
 		if configPath == "" && runtime.GOOS == "linux" && os.Geteuid() == 0 {
 			return runAsOperator(ctx, command, extra, useJSON)
@@ -234,8 +263,16 @@ func run(ctx context.Context, args []string) error {
 	case "setup-iran", "join", "issue-link", "enroll-serve", "ingress", "enable-udp":
 		return runSetup(ctx, command, extra)
 	}
-	if (command == "apply" && len(extra) != 1) || (command == "calibrate" && len(extra) > 1) ||
-		(command != "apply" && command != "calibrate" && len(extra) != 0) {
+	minArgs, maxArgs := 0, 0
+	switch command {
+	case "apply", "auto":
+		minArgs, maxArgs = 1, 1
+	case "select":
+		minArgs, maxArgs = 2, 2
+	case "calibrate":
+		maxArgs = 1
+	}
+	if len(extra) < minArgs || len(extra) > maxArgs || (command == "auto" && extra[0] != "on" && extra[0] != "off") {
 		usage()
 		return flag.ErrHelp
 	}
@@ -257,7 +294,7 @@ func run(ctx context.Context, args []string) error {
 		return serveAgent(ctx, config)
 	}
 	switch command {
-	case "status", "first-check", "report-worker", "calibrate", "apply", "rollback", "watch":
+	case "status", "paths", "scan", "select", "auto", "first-check", "report-worker", "calibrate", "apply", "rollback", "watch":
 	default:
 		usage()
 		return flag.ErrHelp
@@ -289,7 +326,7 @@ func run(ctx context.Context, args []string) error {
 	case "report-worker":
 		return c.reportLoop(ctx)
 	}
-	if command != "status" {
+	if command != "status" && command != "paths" {
 		unlock, err := lock(config.StateDir)
 		if err != nil {
 			return err
@@ -300,7 +337,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if command != "status" {
+	if command == "calibrate" || command == "select" || command == "apply" || command == "rollback" {
 		finish, cancel := context.WithTimeout(ctx, 20*time.Second)
 		err = c.recover(finish, &s)
 		cancel()
@@ -312,6 +349,47 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	switch command {
+	case "paths", "scan":
+		var report pathReport
+		if command == "scan" {
+			if s.Pending != nil {
+				return errors.New("wait for the previous tunnel operation to finish")
+			}
+			progress := io.Writer(os.Stderr)
+			if useJSON && os.Getenv("NEO_SCAN_PROGRESS") == "" {
+				progress = io.Discard
+			}
+			report, err = c.scanPaths(ctx, s, progress)
+		} else {
+			report, err = c.pathReport(ctx, s)
+		}
+		if err != nil {
+			return err
+		}
+		if useJSON {
+			return out(report)
+		}
+		printPathReport(os.Stdout, report, command == "scan")
+		return nil
+	case "auto":
+		s.AutoPreference = ptr(extra[0] == "on")
+		if err := c.save(s); err != nil {
+			return err
+		}
+		if useJSON {
+			return out(s)
+		}
+		fmt.Printf("Automatic quality switching: %s. Health failover remains enabled.\n", extra[0])
+		return nil
+	case "select":
+		if s.Active.ID != extra[1] {
+			return errors.New("the preferred path changed; refresh the path list")
+		}
+		if s.Active.Profile != extra[0] {
+			if err := c.switchRoute(ctx, &s, extra[0], newID(), operatorSelection); err != nil {
+				return err
+			}
+		}
 	case "status":
 		s := c.status(ctx, s)
 		if useJSON {
@@ -341,7 +419,7 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	if command == "apply" || command == "rollback" {
+	if command == "apply" || command == "rollback" || command == "select" {
 		if useJSON {
 			return out(s)
 		}
@@ -352,6 +430,7 @@ func run(ctx context.Context, args []string) error {
 
 func (c *controller) watch(ctx context.Context) error {
 	var last map[string]bool
+	var quality qualityTracker
 	var snapshot dashboardSnapshot
 	var udp string
 	var sampledUDP time.Time
@@ -399,6 +478,9 @@ func (c *controller) watch(ctx context.Context) error {
 				s, err := c.state()
 				if err == nil {
 					err = c.maintain(ctx, &s)
+				}
+				if err == nil {
+					err = c.watchQuality(ctx, &s, &quality, health)
 				}
 				if err != nil {
 					fmt.Fprintln(os.Stderr, asciiConsole(err.Error()))

@@ -17,6 +17,7 @@ ha_src=build/vendor/haproxy.tgz
 fetch "https://www.haproxy.org/download/3.4/src/haproxy-$haproxy.tar.gz" "$ha_src" ccfd342f3724c2cd659574044d788f44e20b212467c6bd5edbbfc517a2775dca
 fetch "https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5" build/vendor/musl-COPYRIGHT f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af
 make linux
+toml_module=$("${GO:-go}" list -m -f '{{.Dir}}' github.com/BurntSushi/toml)
 tar -xzf "$ha_src" -C "$work"
 for arch in amd64 arm64; do
     case $arch in
@@ -47,6 +48,7 @@ for arch in amd64 arm64; do
     sed 's@/usr/sbin/haproxy@/usr/local/libexec/neo-tunnel/haproxy@g' examples/systemd/neo-haproxy.service > "$tree/systemd/neo-haproxy.service"
     sed -e 's@/usr/local/bin/frps@/usr/local/libexec/neo-tunnel/frps@g' -e 's@/usr/local/bin/frpc@/usr/local/libexec/neo-tunnel/frpc@g' deploy/frp-run > "$tree/frp-run"
     cp LICENSE THIRD_PARTY.md "$tree/licenses/"
+    cp "$toml_module/COPYING" "$tree/licenses/toml.txt"
     cp "$work/frp_${frp}_linux_$arch/LICENSE" "$tree/licenses/frp.txt"
     cp "$work/haproxy-$haproxy/LICENSE" "$tree/licenses/haproxy.txt"
     cp "$ha_src" "$tree/licenses/haproxy-source.tar.gz"

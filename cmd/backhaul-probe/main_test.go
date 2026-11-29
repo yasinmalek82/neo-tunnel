@@ -98,3 +98,26 @@ func TestCalibrationEchoIsBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectionalSpeedTransfer(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/speed", nil)
+	res := httptest.NewRecorder()
+	canaryHandler(res, req)
+	if res.Code != http.StatusOK || res.Body.Len() != 512<<10 {
+		t.Fatalf("download returned status %d and %d bytes", res.Code, res.Body.Len())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/speed", bytes.NewReader(res.Body.Bytes()))
+	upload := httptest.NewRecorder()
+	canaryHandler(upload, req)
+	if upload.Code != http.StatusNoContent || upload.Body.Len() != 0 {
+		t.Fatalf("upload returned status %d and %d bytes", upload.Code, upload.Body.Len())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/speed", bytes.NewReader([]byte("short")))
+	upload = httptest.NewRecorder()
+	canaryHandler(upload, req)
+	if upload.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("short upload returned status %d", upload.Code)
+	}
+}

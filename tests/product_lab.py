@@ -97,7 +97,14 @@ while True:
                 after = docker("exec", iran, "systemctl", "show", "--property=MainPID", *units)
                 assert before == after, (before, after)
                 assert docker("exec", iran, "cat", "/usr/local/share/neo-tunnel/install-version").strip() == "v0.2.2"
+                probe_unit = ["systemctl", "show", "--property=MainPID", "neo-probe.service"]
+                probe_before = docker("exec", foreign, *probe_unit)
                 docker("exec", foreign, "bash", "/neo-release/install.sh", "--bundle", "/neo-release", "--install-only")
+                probe_after = docker("exec", foreign, *probe_unit)
+                assert probe_after not in (probe_before, "MainPID=0\n"), (probe_before, probe_after)
+                downloaded = docker("exec", foreign, "curl", "-fsS", "-o", "/dev/null", "-w", "%{size_download}",
+                                    "http://127.0.0.1:18080/speed")
+                assert int(downloaded) == 512 << 10, downloaded
                 docker("exec", iran, "neo-tunnel", "enable-udp")
                 docker("exec", iran, "curl", "-fsS", "http://127.0.0.1:16443/")
                 print("PASS upgrade preserves running Iran data-plane processes and TCP forwarding", flush=True)
@@ -174,6 +181,28 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             cpu = (after["CPUUsageNSec"] - before["CPUUsageNSec"]) / 1e9 / (time.monotonic() - started) * 100
             assert rss < 32 << 20 and cpu < 1.0, (rss, cpu)
             print(f"PASS dashboard service budget ({rss / (1<<20):.1f} MiB, {cpu:.3f}% of one core)", flush=True)
+
+            docker("exec", "-i", iran, "neo-tunnel", "uninstall", data="no\n")
+            docker("exec", iran, "curl", "-fsS", "http://127.0.0.1:16443/")
+            docker("exec", iran, "systemd-run", "--unit=neo-unrelated", "/bin/sleep", "300")
+            for name in (iran, foreign):
+                docker("exec", "-i", name, "neo-tunnel", "uninstall", data="UNINSTALL\n")
+                docker("exec", name, "sh", "-ec", """
+                    for path in /etc/neo-tunnel /var/lib/neo-tunnel /var/lib/neo-tunnel-admin \\
+                        /usr/local/bin/neo-tunnel /usr/local/bin/backhaul-probe \\
+                        /usr/local/share/neo-tunnel /usr/local/libexec/neo-tunnel \\
+                        /usr/local/libexec/neo-frp-run /etc/systemd/system/neo-*.service \\
+                        /etc/systemd/system/neo.slice /etc/systemd/system/multi-user.target.wants/neo-*; do
+                        test ! -e "$path" && test ! -L "$path" || exit 1
+                    done
+                    test -z "$(systemctl list-units --no-legend 'neo-frp@*.service' neo-agent.service neo-enrollment.service)"
+                """)
+                if name == iran:
+                    docker("exec", iran, "systemctl", "is-active", "neo-unrelated.service")
+                    docker("exec", foreign, "systemctl", "is-active", "neo-frp@frpc-primary.service")
+                    docker("exec", iran, "bash", "/neo-release/install.sh", "--bundle", "/neo-release", "--install-only")
+            docker("exec", foreign, "curl", "-fsS", "http://127.0.0.1:14443/")
+            print("PASS uninstall cancellation, local removal on both roles, unrelated services and reinstall", flush=True)
         except Exception:
             for name in (iran, foreign):
                 try:

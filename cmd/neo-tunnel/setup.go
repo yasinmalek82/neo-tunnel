@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"neo-tunnel/internal/durable"
 )
 
 const configHome = "/etc/neo-tunnel"
@@ -70,7 +72,8 @@ func runSetup(ctx context.Context, command string, args []string) error {
 	case "setup-iran":
 		in := bufio.NewReader(os.Stdin)
 		if len(args) == 0 {
-			return iranWizard(ctx, in)
+			_, err := iranWizard(ctx, in)
+			return err
 		}
 		return errors.New("use setup-iran through the interactive menu")
 	case "issue-link":
@@ -99,8 +102,15 @@ func runSetup(ctx context.Context, command string, args []string) error {
 			if err != nil {
 				return err
 			}
-			pending, err = prepareJoin(ctx, string(raw))
+			pending, err = stageJoin(path, string(raw), pending)
 			if err != nil {
+				return err
+			}
+			pending.Reply, err = enroll(ctx, string(raw), *pending.Request, pending.RequestID)
+			if err != nil {
+				return err
+			}
+			if err := pending.Reply.Site.validate(); err != nil {
 				return err
 			}
 			if err := atomicJSON(path, pending); err != nil {
@@ -130,16 +140,26 @@ func terminalMenu(ctx context.Context) error {
 	}
 	in := bufio.NewReader(os.Stdin)
 	for {
-		fmt.Print("\nNEO Tunnel\n1. Set up Iran\n2. Join foreign server\n3. Manage tunnel\n4. Pilot report\n5. Open dashboard\n6. Set up Telegram on Sweden\n0. Exit\n")
-		choice, err := ask(in, "Select an option", "")
-		if errors.Is(err, io.EOF) || choice == "0" {
+		view := menuView{Title: "NEO Tunnel", Actions: []string{
+			"Set up Iran", "Join foreign server", "Manage routes", "Pilot report",
+			"Open dashboard", "Set up Telegram on Sweden", "Uninstall NEO Tunnel",
+		}}
+		if role, _ := installedRole(); role == "iran" {
+			view.Initial = 2
+			view.Lines = []string{"Server role   Iran"}
+		} else if role == "foreign" {
+			view.Initial = 1
+			view.Lines = []string{"Server role   Foreign"}
+		}
+		choice, err := chooseMenu(ctx, in, view)
+		if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || choice < 0 && err == nil {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
 		switch choice {
-		case "1":
+		case 0:
 			if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 				err = errors.New("run this option with sudo on Linux")
 				break
@@ -149,9 +169,13 @@ func terminalMenu(ctx context.Context) error {
 				err = lockErr
 				break
 			}
-			err = iranWizard(ctx, in)
+			var issued bool
+			issued, err = iranWizard(ctx, in)
 			unlock()
-		case "2":
+			if err == nil && issued {
+				err = waitForForeign(ctx, in)
+			}
+		case 1:
 			fmt.Println("Run the one-line installation command printed on Iran, or paste the setup link here.")
 			var input string
 			fmt.Print("Setup link (input hidden): ")
@@ -173,46 +197,49 @@ func terminalMenu(ctx context.Context) error {
 			child.Stdin = strings.NewReader(input)
 			child.Stdout, child.Stderr = os.Stdout, os.Stderr
 			err = child.Run()
-		case "3":
-			fmt.Println("1. Status\n2. Calibrate\n3. Apply proposal\n4. Roll back\n5. Show enrollment command")
-			var sub string
-			sub, err = ask(in, "Select an action", "1")
-			commands := map[string]string{"1": "status", "2": "calibrate", "3": "apply", "4": "rollback", "5": "issue-link"}
-			if err != nil || commands[sub] == "" {
+		case 2:
+			err = manageRoutes(ctx, in)
+			if err == nil {
+				continue
+			}
+		case 3:
+			var sub int
+			sub, err = chooseMenu(ctx, in, menuView{Title: "NEO Tunnel / Pilot report", Initial: 1, Actions: []string{
+				"Start seven-day pilot", "Status", "Stop pilot and disable automatic start", "Export report",
+			}})
+			if sub < 0 && err == nil {
+				continue
+			}
+			if err != nil {
 				break
 			}
-			args := []string{commands[sub]}
-			if sub == "3" {
-				id, e := ask(in, "Proposal ID", "")
-				if e != nil {
-					err = e
-					break
-				}
-				args = append(args, id)
-			}
-			err = run(ctx, args)
-		case "4":
-			fmt.Println("1. Start seven-day pilot\n2. Status\n3. Stop pilot and disable automatic start\n4. Export report")
-			var sub string
-			sub, err = ask(in, "Select an action", "2")
-			actions := map[string]string{"1": "start", "2": "status", "3": "stop", "4": "export"}
-			if err != nil || actions[sub] == "" {
-				break
-			}
+			actions := []string{"start", "status", "stop", "export"}
 			err = run(ctx, []string{"pilot", actions[sub]})
-		case "5":
+		case 4:
 			var site siteSettings
 			err = readJSON(filepath.Join(adminHome, "site.json"), &site)
 			if err == nil {
 				fmt.Printf("On your computer: ssh -N -L 8787:127.0.0.1:8787 USER@%s\nOpen http://127.0.0.1:8787/\n", site.Host)
 			}
-		case "6":
+		case 5:
 			err = setupTelegram(ctx, in, "setup")
-		default:
-			fmt.Println("Choose a number from the menu.")
+		case 6:
+			var removed bool
+			removed, err = uninstall(ctx, in)
+			if removed {
+				return nil
+			}
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, asciiConsole(err.Error()))
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if _, err := ask(in, "Press Enter to return to the menu", ""); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
 		}
 	}
 }
@@ -253,55 +280,56 @@ func (s siteSettings) validate() error {
 	return nil
 }
 
-func iranWizard(ctx context.Context, in *bufio.Reader) error {
+func iranWizard(ctx context.Context, in *bufio.Reader) (bool, error) {
 	var saved siteSettings
 	if err := readJSON(filepath.Join(adminHome, "site.json"), &saved); err == nil {
 		fmt.Println("Iran configuration already exists.")
 		if err := installIran(ctx, saved); err != nil {
-			return err
+			return false, err
 		}
-		return issueLink(ctx)
+		err := issueLink(ctx)
+		return err == nil, err
 	} else if !os.IsNotExist(err) {
-		return err
+		return false, err
 	}
 	host, err := ask(in, "Iran address for Sweden (example: iran.example.net)", "")
 	if err != nil {
-		return err
+		return false, err
 	}
 	public, err := ask(in, "Expose customer ingress publicly? (no = local test only)", "no")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if public != "yes" && public != "no" {
-		return errors.New("enter yes or no")
+		return false, errors.New("enter yes or no")
 	}
 	port, err := ask(in, "Iran customer port (example: 16443)", "16443")
 	if err != nil {
-		return err
+		return false, err
 	}
 	app, err := ask(in, "Sweden application port on 127.0.0.1 (example: 14443)", "14443")
 	if err != nil {
-		return err
+		return false, err
 	}
 	udp, err := ask(in, "Forward UDP on the same customer port? (yes/no)", "no")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if udp != "yes" && udp != "no" {
-		return errors.New("enter yes or no")
+		return false, errors.New("enter yes or no")
 	}
 
 	p, e1 := strconv.Atoi(port)
 	a, e2 := strconv.Atoi(app)
 	if e1 != nil || e2 != nil {
-		return errors.New("ports must be integers")
+		return false, errors.New("ports must be integers")
 	}
 	site := siteSettings{Host: host, Bind: "127.0.0.1", Port: p, AppPort: a, UDP: udp == "yes"}
 	if public == "yes" {
 		site.Bind = "0.0.0.0"
 	}
 	if err := site.validate(); err != nil {
-		return err
+		return false, err
 	}
 	protocols := "TCP"
 	if site.UDP {
@@ -310,12 +338,13 @@ func iranWizard(ctx context.Context, in *bufio.Reader) error {
 	fmt.Printf("\nIran host: %s\nCustomer ingress: %s:%d (%s)\nSweden application: 127.0.0.1:%d\nPrimary: TCP/TLS 17000 | Standby: QUIC UDP 17011\nTemporary setup: TCP 17005\n", site.Host, site.Bind, site.Port, protocols, site.AppPort)
 	ok, err := ask(in, "Create tunnel? (yes/no)", "no")
 	if err != nil || ok != "yes" {
-		return err
+		return false, err
 	}
 	if err := installIran(ctx, site); err != nil {
-		return err
+		return false, err
 	}
-	return issueLink(ctx)
+	err = issueLink(ctx)
+	return err == nil, err
 }
 
 func tool(ctx context.Context, binary string, args ...string) error {
@@ -646,9 +675,12 @@ func issueLink(ctx context.Context) error {
 }
 
 type pendingJoin struct {
-	Reply    enrollmentReply `json:"reply"`
-	FRPKey   []byte          `json:"frp_private_key"`
-	AgentKey []byte          `json:"agent_private_key"`
+	Reply      enrollmentReply    `json:"reply"`
+	FRPKey     []byte             `json:"frp_private_key"`
+	AgentKey   []byte             `json:"agent_private_key"`
+	Request    *enrollmentRequest `json:"request,omitempty"`
+	RequestID  string             `json:"request_id,omitempty"`
+	LinkDigest string             `json:"link_sha256,omitempty"`
 }
 
 func makeCSR() ([]byte, []byte, error) {
@@ -660,7 +692,22 @@ func makeCSR() ([]byte, []byte, error) {
 	return csr, pem, err
 }
 
-func prepareJoin(ctx context.Context, link string) (pendingJoin, error) {
+func stageJoin(path, link string, pending pendingJoin) (pendingJoin, error) {
+	parsed, _, _, err := parseEnrollmentLink(link)
+	if err != nil {
+		return pendingJoin{}, err
+	}
+	parsed.RawQuery = parsed.Query().Encode()
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(parsed.String())))
+	if pending.LinkDigest == digest {
+		if pending.Request == nil || pending.RequestID == "" || len(pending.FRPKey) == 0 || len(pending.AgentKey) == 0 {
+			return pendingJoin{}, errors.New("saved enrollment request is incomplete")
+		}
+		if err := durable.ConfirmReplacement(filepath.Dir(path)); err != nil {
+			return pendingJoin{}, err
+		}
+		return pending, nil
+	}
 	frp, frpKey, err := makeCSR()
 	if err != nil {
 		return pendingJoin{}, err
@@ -669,14 +716,14 @@ func prepareJoin(ctx context.Context, link string) (pendingJoin, error) {
 	if err != nil {
 		return pendingJoin{}, err
 	}
-	reply, err := enroll(ctx, link, enrollmentRequest{FRP: frp, Agent: agent})
-	if err != nil {
+	pending = pendingJoin{
+		FRPKey: frpKey, AgentKey: agentKey, Request: &enrollmentRequest{FRP: frp, Agent: agent},
+		RequestID: newID(), LinkDigest: digest,
+	}
+	if err := atomicJSON(path, pending); err != nil {
 		return pendingJoin{}, err
 	}
-	if err := reply.Site.validate(); err != nil {
-		return pendingJoin{}, err
-	}
-	return pendingJoin{Reply: reply, FRPKey: frpKey, AgentKey: agentKey}, nil
+	return pending, nil
 }
 
 func installForeign(ctx context.Context, p pendingJoin) error {

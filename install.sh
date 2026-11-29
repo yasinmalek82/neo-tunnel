@@ -87,22 +87,27 @@ if [[ ! -f $receipt ]]; then
         if [[ -e /etc/systemd/system/${file##*/} ]]; then printf 'An unmanaged NEO service already exists.\n' >&2; exit 1; fi
     done
 fi
-if [[ $previous == v0.2.0 || $previous == v0.2.1 ]]; then
+manager=/usr/local/bin/neo-tunnel
+probe=/usr/local/bin/backhaul-probe
+if [[ $previous == v0.2.0 || $previous == v0.2.1 ]] ||
+   { [[ $previous == "$version" && -x $manager && -x $probe ]] &&
+     { ! cmp -s "$tree/bin/neo-tunnel" "$manager" || ! cmp -s "$tree/bin/backhaul-probe" "$probe"; }; }; then
     # Restart management services and retain the running data-plane processes.
-    bin=/usr/local/bin/neo-tunnel
-    cp -p -- "$bin" "$tmp/previous-binary"
+    cp -p -- "$manager" "$tmp/previous-manager"
+    cp -p -- "$probe" "$tmp/previous-probe"
     active=()
-    for unit in neo-watch.service neo-dashboard.service neo-agent.service; do
+    new_report=false
+    for unit in neo-watch.service neo-dashboard.service neo-agent.service neo-probe.service neo-report.service neo-telegram.service; do
         if systemctl is-active --quiet "$unit"; then active+=("$unit"); fi
     done
     rollback_upgrade() {
-        if [[ -f /etc/neo-tunnel/controller.json ]]; then
+        if "$new_report"; then
             systemctl disable --now neo-report.service >/dev/null 2>&1 || true
         fi
-        printf 'Upgrade failed. Restoring the previous controller.\n' >&2
-        if ! put 0755 "$tmp/previous-binary" "$bin"; then
-            printf 'Could not restore the previous binary.\n' >&2
-        elif (( ${#active[@]} )); then
+        printf 'Upgrade failed. Restoring the previous controller and probe.\n' >&2
+        put 0755 "$tmp/previous-manager" "$manager" || printf 'Could not restore the previous controller.\n' >&2
+        put 0755 "$tmp/previous-probe" "$probe" || printf 'Could not restore the previous probe.\n' >&2
+        if (( ${#active[@]} )); then
             systemctl restart "${active[@]}" || true
         fi
         exit 1
@@ -111,7 +116,8 @@ if [[ $previous == v0.2.0 || $previous == v0.2.1 ]]; then
         put 0644 "$tree/systemd/$unit" "/etc/systemd/system/$unit"
     done
     systemctl daemon-reload
-    put 0755 "$tree/bin/neo-tunnel" "$bin"
+    put 0755 "$tree/bin/neo-tunnel" "$manager" || rollback_upgrade
+    put 0755 "$tree/bin/backhaul-probe" "$probe" || rollback_upgrade
     if (( ${#active[@]} )); then
         systemctl restart "${active[@]}" || rollback_upgrade
         sleep 1
@@ -119,7 +125,8 @@ if [[ $previous == v0.2.0 || $previous == v0.2.1 ]]; then
             systemctl is-active --quiet "$unit" || rollback_upgrade
         done
     fi
-    if systemctl is-active --quiet neo-watch.service; then
+    if systemctl is-active --quiet neo-watch.service && ! systemctl is-active --quiet neo-report.service; then
+        new_report=true
         systemctl enable --now neo-report.service || rollback_upgrade
     fi
     printf '%s\n' "$version" > "$tmp/version"

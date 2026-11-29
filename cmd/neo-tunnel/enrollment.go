@@ -26,24 +26,37 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"neo-tunnel/internal/durable"
 )
 
 const enrollmentPort = "17005"
 const enrollmentLife = 15 * time.Minute
 
 type enrollmentGrant struct {
-	Digest  string    `json:"digest"`
-	Expires time.Time `json:"expires"`
-	Used    bool      `json:"used"`
+	Digest  string            `json:"digest"`
+	Expires time.Time         `json:"expires"`
+	Used    bool              `json:"used"`
+	Issued  *issuedEnrollment `json:"issued,omitempty"`
 }
 
-func (g *enrollmentGrant) consume(token string, now time.Time) error {
-	if g.Used || !now.Before(g.Expires) {
-		return errors.New("enrollment link expired or already used")
+func (g *enrollmentGrant) authenticate(token string, now time.Time) error {
+	if !now.Before(g.Expires) {
+		return errors.New("enrollment link expired")
 	}
 	digest := sha256.Sum256([]byte(token))
 	if subtle.ConstantTimeCompare([]byte(g.Digest), []byte(hex.EncodeToString(digest[:]))) != 1 {
 		return errors.New("invalid enrollment token")
+	}
+	return nil
+}
+
+func (g *enrollmentGrant) consume(token string, now time.Time) error {
+	if g.Used {
+		return errors.New("enrollment link already used")
+	}
+	if err := g.authenticate(token, now); err != nil {
+		return err
 	}
 	g.Used = true
 	return nil
@@ -70,6 +83,37 @@ type enrollmentReply struct {
 	AgentCA []byte       `json:"management_ca"`
 	Primary string       `json:"primary_token"`
 	Standby string       `json:"standby_token"`
+}
+
+type issuedEnrollment struct {
+	RequestID   string          `json:"request_id"`
+	CSRDigest   string          `json:"csr_sha256"`
+	TokenDigest string          `json:"tokens_sha256"`
+	Reply       enrollmentReply `json:"reply"`
+}
+
+func csrDigest(request enrollmentRequest) string {
+	frp := sha256.Sum256(request.FRP)
+	agent := sha256.Sum256(request.Agent)
+	return fmt.Sprintf("%x", sha256.Sum256(append(frp[:], agent[:]...)))
+}
+
+func loadEnrollmentTokens(config string, reply *enrollmentReply) (string, error) {
+	for name, destination := range map[string]*string{"primary.token": &reply.Primary, "standby.token": &reply.Standby} {
+		raw, err := os.ReadFile(filepath.Join(config, "secrets", name))
+		if err != nil {
+			return "", err
+		}
+		*destination = strings.TrimSpace(string(raw))
+	}
+	data, _ := json.Marshal([2]string{reply.Primary, reply.Standby})
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+func writeEnrollmentReply(w http.ResponseWriter, reply enrollmentReply) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(reply)
 }
 
 func keyPair() (*ecdsa.PrivateKey, []byte, error) {
@@ -160,15 +204,49 @@ func enrollmentHandler(admin, config string) http.Handler {
 		defer mutex.Unlock()
 		path := filepath.Join(admin, "grant.json")
 		var g enrollmentGrant
-		if readJSON(path, &g) != nil || g.consume(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), time.Now()) != nil {
-			http.Error(w, "Enrollment link is invalid, expired, or already used", http.StatusUnauthorized)
+		token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		requestID := r.Header.Get("Idempotency-Key")
+		reject := func() { http.Error(w, "Enrollment link is invalid, expired, or already used", http.StatusUnauthorized) }
+		if !bearer || readJSON(path, &g) != nil || g.authenticate(token, time.Now()) != nil {
+			reject()
 			return
 		}
+		if g.Used && (g.Issued == nil || requestID == "" || g.Issued.RequestID != requestID) {
+			reject()
+			return
+		}
+		if requestID != "" {
+			raw, err := hex.DecodeString(requestID)
+			if err != nil || len(raw) != 16 {
+				http.Error(w, "Invalid enrollment request ID", http.StatusBadRequest)
+				return
+			}
+		}
 		var in enrollmentRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&in) != nil || decoder.Decode(new(any)) != io.EOF {
+		if decodeJSON(http.MaxBytesReader(w, r.Body, 8192), &in) != nil {
 			http.Error(w, "Invalid enrollment request", http.StatusBadRequest)
+			return
+		}
+		if g.Used {
+			if g.Issued.CSRDigest != csrDigest(in) {
+				reject()
+				return
+			}
+			out := g.Issued.Reply
+			tokenDigest, err := loadEnrollmentTokens(config, &out)
+			if err != nil || tokenDigest != g.Issued.TokenDigest {
+				http.Error(w, "Enrollment credentials changed; request a new link", http.StatusConflict)
+				return
+			}
+			if !time.Now().Before(g.Expires) {
+				reject()
+				return
+			}
+			if err := durable.ConfirmReplacement(admin); err != nil {
+				http.Error(w, "Cannot confirm enrollment state", 500)
+				return
+			}
+			writeEnrollmentReply(w, out)
 			return
 		}
 		var out enrollmentReply
@@ -187,22 +265,26 @@ func enrollmentHandler(admin, config string) http.Handler {
 			http.Error(w, "Iran configuration is unavailable", 500)
 			return
 		}
-		for name, dst := range map[string]*string{"primary.token": &out.Primary, "standby.token": &out.Standby} {
-			value, err := os.ReadFile(filepath.Join(config, "secrets", name))
-			if err != nil {
-				http.Error(w, "Iran configuration is unavailable", 500)
-				return
-			}
-			*dst = strings.TrimSpace(string(value))
+		tokenDigest, err := loadEnrollmentTokens(config, &out)
+		if err != nil {
+			http.Error(w, "Iran configuration is unavailable", 500)
+			return
+		}
+		if g.consume(token, time.Now()) != nil {
+			reject()
+			return
+		}
+		if requestID != "" {
+			cached := out
+			cached.Primary, cached.Standby = "", ""
+			g.Issued = &issuedEnrollment{requestID, csrDigest(in), tokenDigest, cached}
 		}
 		// Persist consumption before sending any credential.
 		if atomicJSON(path, g) != nil {
 			http.Error(w, "Cannot store enrollment state", 500)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(out)
+		writeEnrollmentReply(w, out)
 	})
 }
 
@@ -239,17 +321,25 @@ func serveEnrollment(ctx context.Context, admin, config string) error {
 	return err
 }
 
-func enroll(ctx context.Context, link string, req enrollmentRequest) (enrollmentReply, error) {
-	var out enrollmentReply
+func parseEnrollmentLink(link string) (*url.URL, []byte, string, error) {
 	u, err := url.Parse(strings.TrimSpace(link))
 	if err != nil || u.Scheme != "neo-tunnel" || u.User != nil || u.Fragment != "" || u.Path != "/join" || u.Hostname() == "" || u.Port() != enrollmentPort {
-		return out, errors.New("invalid setup link")
+		return nil, nil, "", errors.New("invalid setup link")
 	}
 	q := u.Query()
 	pin, err := hex.DecodeString(q.Get("pin"))
 	token, tokenErr := hex.DecodeString(q.Get("token"))
 	if err != nil || len(pin) != 32 || tokenErr != nil || len(token) != 32 {
-		return out, errors.New("invalid enrollment token or fingerprint")
+		return nil, nil, "", errors.New("invalid enrollment token or fingerprint")
+	}
+	return u, pin, q.Get("token"), nil
+}
+
+func enroll(ctx context.Context, link string, req enrollmentRequest, requestID string) (enrollmentReply, error) {
+	var out enrollmentReply
+	u, pin, token, err := parseEnrollmentLink(link)
+	if err != nil {
+		return out, err
 	}
 	u.Scheme = "https"
 	u.RawQuery = ""
@@ -261,7 +351,10 @@ func enroll(ctx context.Context, link string, req enrollmentRequest) (enrollment
 	if err != nil {
 		return out, err
 	}
-	request.Header.Set("Authorization", "Bearer "+q.Get("token"))
+	request.Header.Set("Authorization", "Bearer "+token)
+	if requestID != "" {
+		request.Header.Set("Idempotency-Key", requestID)
+	}
 	request.Header.Set("Content-Type", "application/json")
 	client := http.Client{Timeout: 8 * time.Second, CheckRedirect: noRedirect, Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
