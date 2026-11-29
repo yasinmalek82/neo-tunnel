@@ -76,7 +76,7 @@ func OpenSystemd() (Systemd, error) {
 func (s Systemd) plan(b instanceBundle, revision uint64) store.Plan {
 	return store.Plan{RequestID: b.manifest.RequestID, ServerID: s.inventory.ServerID,
 		OwnerID: b.manifest.OwnerID, ExpectedRevision: revision, Generation: b.manifest.Generation,
-		ArtifactDigest: b.digest, Claims: b.claims}
+		ArtifactDigest: b.digest, Claims: b.claims, Kind: b.manifest.kind()}
 }
 
 func (s Systemd) Plan(ctx context.Context, m Manifest) (store.Plan, error) {
@@ -101,6 +101,9 @@ func (s Systemd) Plan(ctx context.Context, m Manifest) (store.Plan, error) {
 }
 
 func (s Systemd) Apply(ctx context.Context, m Manifest, plan store.Plan) (LocalReport, error) {
+	if m.kind() != "" {
+		return LocalReport{}, errors.New("use the two-host creation workflow for this manifest")
+	}
 	b, err := s.bundle(m)
 	if err != nil {
 		return LocalReport{}, err
@@ -113,22 +116,7 @@ func (s Systemd) Apply(ctx context.Context, m Manifest, plan store.Plan) (LocalR
 		return LocalReport{}, err
 	}
 	defer unlock()
-	snapshot, err := s.store.Read()
-	if err != nil {
-		return LocalReport{}, err
-	}
-	if _, exists := snapshot.Operations[m.RequestID]; !exists {
-		if err := s.checkNew(snapshot, plan); err != nil {
-			return LocalReport{}, err
-		}
-		if err := b.validate(ctx); err != nil {
-			return LocalReport{}, err
-		}
-		if err := b.persist(); err != nil {
-			return LocalReport{}, err
-		}
-	}
-	receipt, err := s.store.Reserve(ctx, plan, plan.Digest())
+	receipt, err := s.reserve(ctx, m, plan)
 	if err != nil {
 		if errors.Is(err, store.ErrUnknownCommit) {
 			report, _ := s.InspectRequest(ctx, plan.RequestID)
@@ -138,6 +126,37 @@ func (s Systemd) Apply(ctx context.Context, m Manifest, plan store.Plan) (LocalR
 		return LocalReport{}, err
 	}
 	return s.resume(ctx, receipt)
+}
+
+// reserve runs under the host executor lock.
+func (s Systemd) reserve(ctx context.Context, m Manifest, plan store.Plan) (store.Receipt, error) {
+	snapshot, err := s.store.Read()
+	if err != nil {
+		return store.Receipt{}, err
+	}
+	if existing, ok := snapshot.Operations[plan.RequestID]; ok {
+		if existing.Receipt.PlanDigest != plan.Digest() {
+			return store.Receipt{}, store.ErrRequestMismatch
+		}
+		return s.store.Reserve(ctx, plan, plan.Digest())
+	}
+	b, err := s.bundle(m)
+	if err != nil {
+		return store.Receipt{}, err
+	}
+	if plan.Digest() != s.plan(b, plan.ExpectedRevision).Digest() {
+		return store.Receipt{}, store.ErrPlanDigest
+	}
+	if err := s.checkNew(snapshot, plan); err != nil {
+		return store.Receipt{}, err
+	}
+	if err := b.validate(ctx); err != nil {
+		return store.Receipt{}, err
+	}
+	if err := b.persist(); err != nil {
+		return store.Receipt{}, err
+	}
+	return s.store.Reserve(ctx, plan, plan.Digest())
 }
 
 func (s Systemd) checkNew(snapshot store.Snapshot, plan store.Plan) error {
@@ -165,6 +184,9 @@ func (s Systemd) Resume(ctx context.Context, request string) (LocalReport, error
 	operation, ok := snapshot.Operations[request]
 	if !ok {
 		return LocalReport{}, fmt.Errorf("unknown local request %q", request)
+	}
+	if operation.Kind != "" {
+		return LocalReport{}, errors.New("use the two-host creation workflow for this request")
 	}
 	return s.resume(ctx, operation.Receipt)
 }

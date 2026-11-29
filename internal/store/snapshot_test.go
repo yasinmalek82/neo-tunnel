@@ -158,3 +158,27 @@ func TestSnapshotAcrossSystemRestart(t *testing.T) {
 		t.Fatalf("unexpected restart phase %q", phase)
 	}
 }
+
+func TestOutboundPeerOwnsOperationWithoutListener(t *testing.T) {
+	s := New(t.TempDir(), "iran")
+	plan := testPlan("outbound", "owner", 0, "127.0.0.1")
+	plan.Claims = nil
+	if _, err := s.Reserve(t.Context(), plan, plan.Digest()); !errors.Is(err, ErrInvalidPlan) {
+		t.Fatalf("untyped empty listener set: %v", err)
+	}
+	plan.Kind = CreatePeer
+	receipt, err := s.Reserve(t.Context(), plan, plan.Digest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Advance(t.Context(), receipt, Reserved, Reverting); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Advance(t.Context(), receipt, Reverting, Applying); err == nil {
+		t.Fatal("activation allowed after durable abort intent")
+	}
+	snapshot, err := s.Read()
+	if err != nil || len(snapshot.Reservations) != 0 || snapshot.Operations["outbound"].Kind != CreatePeer {
+		t.Fatalf("missing outbound ownership: %+v, %v", snapshot, err)
+	}
+}

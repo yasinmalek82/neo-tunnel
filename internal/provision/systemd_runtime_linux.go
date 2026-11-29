@@ -165,6 +165,18 @@ func processSockets(u systemdUnit, engine instanceEngine) (map[string]bool, erro
 	if err != nil || string(raw) != engine.text {
 		return nil, fmt.Errorf("%s running config differs from the artifact", u.name)
 	}
+	for _, file := range engine.tls {
+		name := filepath.Join(proc, "root", engine.runtimeConfig()+"."+file.name)
+		copy, err := os.Open(name)
+		if err != nil {
+			return nil, fmt.Errorf("read %s running TLS artifact: %w", u.name, err)
+		}
+		data, err := io.ReadAll(io.LimitReader(copy, int64(len(file.data)+1)))
+		_ = copy.Close()
+		if err != nil || !bytes.Equal(data, file.data) {
+			return nil, fmt.Errorf("%s running TLS artifact drifted", u.name)
+		}
+	}
 	fds, err := os.ReadDir(filepath.Join(proc, "fd"))
 	if err != nil {
 		return nil, err

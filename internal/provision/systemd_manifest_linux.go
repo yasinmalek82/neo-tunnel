@@ -43,23 +43,28 @@ type EnginePin struct {
 }
 
 type localInventory struct {
-	Version   int            `json:"version"`
-	ServerID  string         `json:"server_id"`
-	FRPS      EnginePin      `json:"frps"`
-	HAProxy   EnginePin      `json:"haproxy"`
-	Protected []domain.Claim `json:"protected_listeners,omitempty"`
+	Version     int            `json:"version"`
+	ServerID    string         `json:"server_id"`
+	Incarnation string         `json:"incarnation,omitempty"`
+	Controller  RemoteTrust    `json:"controller,omitempty"`
+	FRPC        *EnginePin     `json:"frpc,omitempty"`
+	FRPS        EnginePin      `json:"frps"`
+	HAProxy     EnginePin      `json:"haproxy"`
+	Protected   []domain.Claim `json:"protected_listeners,omitempty"`
 }
 
 // Manifest describes the initial, TCP-only Iran-side instance.
 type Manifest struct {
-	Version    int            `json:"version"`
-	RequestID  string         `json:"request_id"`
-	OwnerID    string         `json:"owner_id"`
-	Generation uint64         `json:"generation"`
-	Control    netip.AddrPort `json:"control"`
-	Ingress    netip.AddrPort `json:"ingress"`
-	ProxyPort  uint16         `json:"proxy_port"`
-	Token      string         `json:"token"`
+	Version    int             `json:"version"`
+	RequestID  string          `json:"request_id"`
+	OwnerID    string          `json:"owner_id"`
+	Generation uint64          `json:"generation"`
+	Control    netip.AddrPort  `json:"control"`
+	Ingress    netip.AddrPort  `json:"ingress"`
+	ProxyPort  uint16          `json:"proxy_port"`
+	Token      string          `json:"token"`
+	TLS        *CarrierTLS     `json:"tls,omitempty"`
+	Service    *netip.AddrPort `json:"service,omitempty"`
 }
 
 type instanceBundle struct {
@@ -75,6 +80,7 @@ type instanceEngine struct {
 	pin                                  EnginePin
 	args, verify                         []string
 	claims                               []domain.Claim
+	tls                                  []carrierFile
 }
 
 func DecodeLocalJSON[T any](path string) (T, error) {
@@ -103,6 +109,17 @@ func DecodeLocalJSON[T any](path string) (T, error) {
 	return value, nil
 }
 
+func (m Manifest) kind() store.PlanKind {
+	switch {
+	case m.Service != nil:
+		return store.CreatePeer
+	case m.TLS != nil:
+		return store.CreateIngress
+	default:
+		return ""
+	}
+}
+
 func (m Manifest) claims() ([]domain.Claim, error) {
 	if m.Generation != 1 {
 		return nil, ErrInitialCreateOnly
@@ -110,6 +127,17 @@ func (m Manifest) claims() ([]domain.Claim, error) {
 	if m.Version != 1 || !localName.MatchString(m.RequestID) || !localName.MatchString(m.OwnerID) ||
 		!localToken.MatchString(m.Token) {
 		return nil, errors.New("invalid local manifest version, request ID, owner ID or token")
+	}
+	if m.Service != nil {
+		if m.TLS == nil || m.TLS.ServerName == "" || m.Ingress.IsValid() ||
+			!validCarrierAddress(m.Control) || m.ProxyPort < 1024 ||
+			m.Service.Addr() != netip.MustParseAddr("127.0.0.1") || m.Service.Port() == 0 {
+			return nil, errors.New("invalid outbound FRP manifest")
+		}
+		return nil, nil
+	}
+	if m.TLS != nil && (!m.Ingress.Addr().IsLoopback() || m.TLS.ServerName != "") {
+		return nil, errors.New("two-host create requires a loopback ingress and server TLS material")
 	}
 	claims := []domain.Claim{
 		tcpClaim("carrier", m.Control),
@@ -168,19 +196,35 @@ func (p EnginePin) checkDigest(path string) error {
 }
 
 func (s Systemd) bundle(m Manifest) (instanceBundle, error) {
+	return s.buildBundle(m, "")
+}
+
+func (s Systemd) buildBundle(m Manifest, stored string) (instanceBundle, error) {
 	claims, err := m.claims()
+	if err != nil {
+		return instanceBundle{}, err
+	}
+	if m.Service != nil && s.inventory.FRPC == nil {
+		return instanceBundle{}, errors.New("outbound FRP needs a pinned frpc on this host")
+	}
+	material, err := readCarrierTLS(m.TLS, stored)
 	if err != nil {
 		return instanceBundle{}, err
 	}
 	// Hash the rendered artifact set with a fixed placeholder for its own
 	// content-addressed directory, then render the final absolute paths.
-	engines := s.render(m, claims, "/ARTIFACT_DIR")
+	engines := s.render(m, claims, "/ARTIFACT_DIR", material)
 	spec := struct {
 		Manifest      Manifest
 		Host, Machine string
 		Pins          []EnginePin
 		Files         []string
+		TLS           []string `json:",omitempty"`
 	}{Manifest: m, Host: s.inventory.ServerID, Machine: s.machineID}
+	for _, file := range material {
+		sum := sha256.Sum256(file.data)
+		spec.TLS = append(spec.TLS, hex.EncodeToString(sum[:]))
+	}
 	for _, engine := range engines {
 		spec.Pins = append(spec.Pins, engine.pin)
 		spec.Files = append(spec.Files, engine.unit, engine.config, engine.text, engine.unitText())
@@ -192,14 +236,26 @@ func (s Systemd) bundle(m Manifest) (instanceBundle, error) {
 	sum := sha256.Sum256(append([]byte("neo-tunnel/systemd-bundle/v1\x00"), raw...))
 	digest := hex.EncodeToString(sum[:])
 	path := filepath.Join(localState, "artifacts", digest)
-	return instanceBundle{path, digest, m, claims, s.render(m, claims, path)}, nil
+	return instanceBundle{path, digest, m, claims, s.render(m, claims, path, material)}, nil
 }
 
-func (s Systemd) render(m Manifest, claims []domain.Claim, dir string) []instanceEngine {
+func (s Systemd) render(m Manifest, claims []domain.Claim, dir string, material []carrierFile) []instanceEngine {
 	// The request hash gives the owner a distinct unit pair even if a future
 	// provisioning mode can accept more than one generation.
 	id := sha256.Sum256([]byte(m.RequestID))
 	prefix := fmt.Sprintf("neo-m3a-%s-g%d-%x", m.OwnerID, m.Generation, id[:])
+	if m.Service != nil {
+		engine := instanceEngine{name: "frpc", unit: prefix + "-frpc.service", pin: *s.inventory.FRPC,
+			config: "frpc.toml", args: []string{"-c"}, verify: []string{"verify", "-c"}, tls: material}
+		engine.configPath = filepath.Join(dir, engine.config)
+		engine.args = append(engine.args, engine.runtimeConfig())
+		engine.text = fmt.Sprintf("serverAddr = %q\nserverPort = %d\nloginFailExit = false\nauth.method = \"token\"\nauth.token = %q\ntransport.tls.enable = true\ntransport.tls.serverName = %q\n",
+			m.Control.Addr().String(), m.Control.Port(), m.Token, m.TLS.ServerName) +
+			engine.tlsConfig() +
+			fmt.Sprintf("[[proxies]]\nname = %q\ntype = \"tcp\"\nlocalIP = %q\nlocalPort = %d\nremotePort = %d\n",
+				m.RequestID, m.Service.Addr().String(), m.Service.Port(), m.ProxyPort)
+		return []instanceEngine{engine}
+	}
 	engines := []instanceEngine{
 		{name: "frps", unit: prefix + "-frps.service", pin: s.inventory.FRPS,
 			config: "frps.toml", args: []string{"-c"}, verify: []string{"verify", "-c"}, claims: claims[:2],
@@ -215,6 +271,10 @@ func (s Systemd) render(m Manifest, claims []domain.Claim, dir string) []instanc
 		engine.configPath = filepath.Join(dir, engine.config)
 		engine.args = append(engine.args, engine.runtimeConfig())
 	}
+	if m.TLS != nil {
+		engines[0].tls = material
+		engines[0].text += engines[0].tlsConfig()
+	}
 	return engines
 }
 
@@ -223,6 +283,10 @@ func (e instanceEngine) runtimeConfig() string {
 }
 
 func (e instanceEngine) unitText() string {
+	var mounts strings.Builder
+	for _, file := range e.tls {
+		fmt.Fprintf(&mounts, "BindReadOnlyPaths=%s:%s\n", e.configPath+"."+file.name, e.runtimeConfig()+"."+file.name)
+	}
 	return fmt.Sprintf(`[Unit]
 Description=NEO Tunnel local %s
 After=network-online.target
@@ -234,7 +298,7 @@ Type=exec
 Slice=system.slice
 DynamicUser=yes
 BindReadOnlyPaths=%s:%s
-ExecStart=%s %s
+%sExecStart=%s %s
 Restart=no
 KillMode=control-group
 NoNewPrivileges=yes
@@ -245,7 +309,7 @@ PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target
-`, e.unit, e.configPath, e.runtimeConfig(), e.pin.Path, strings.Join(e.args, " "))
+`, e.unit, e.configPath, e.runtimeConfig(), mounts.String(), e.pin.Path, strings.Join(e.args, " "))
 }
 
 func (b instanceBundle) validate(ctx context.Context) error {
@@ -259,7 +323,15 @@ func (b instanceBundle) validate(ctx context.Context) error {
 			return err
 		}
 		path := filepath.Join(dir, engine.config)
-		if err := os.WriteFile(path, []byte(engine.text), 0600); err != nil {
+		config := engine.text
+		for _, file := range engine.tls {
+			name := path + "." + file.name
+			if err := os.WriteFile(name, file.data, 0600); err != nil {
+				return err
+			}
+			config = strings.ReplaceAll(config, engine.runtimeConfig()+"."+file.name, name)
+		}
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 			return err
 		}
 		validation, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -289,6 +361,11 @@ func (b instanceBundle) persist() error {
 		// read-only bind mount of its own config in its private mount namespace.
 		if err := persistArtifact(engine.configPath, []byte(engine.text), 0444); err != nil {
 			return err
+		}
+		for _, file := range engine.tls {
+			if err := persistArtifact(engine.configPath+"."+file.name, file.data, 0444); err != nil {
+				return err
+			}
 		}
 		if err := persistArtifact(filepath.Join(b.path, engine.unit), []byte(engine.unitText()), 0600); err != nil {
 			return err
@@ -349,7 +426,7 @@ func (s Systemd) loadBundle(work Work) (instanceBundle, error) {
 	if err != nil {
 		return instanceBundle{}, err
 	}
-	b, err := s.bundle(m)
+	b, err := s.buildBundle(m, filepath.Dir(path))
 	if err != nil {
 		return instanceBundle{}, err
 	}

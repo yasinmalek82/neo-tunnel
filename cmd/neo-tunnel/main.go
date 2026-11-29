@@ -156,12 +156,19 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "neo-tunnel [status|first-check|telegram|pilot|dashboard|setup-iran|issue-link|join|ingress|enable-udp|calibrate [profile]|apply <proposal-id>|rollback|watch|agent] [--config FILE] [--json]")
 	fmt.Fprintln(os.Stderr, "neo-tunnel uninstall")
 	fmt.Fprintln(os.Stderr, "neo-tunnel remote [capabilities|digest|prepare|status|resume] (opt-in mTLS)")
-	fmt.Fprintln(os.Stderr, "neo-tunnel local [plan|apply|inspect|resume] (opt-in Linux/systemd)")
+	fmt.Fprintln(os.Stderr, "neo-tunnel local [plan|apply|inspect|resume|peer-plan] (opt-in Linux/systemd)")
+	fmt.Fprintln(os.Stderr, "neo-tunnel tunnel-create [start|status|resume|abort] (opt-in Linux/systemd)")
 	fmt.Fprintln(os.Stderr, "neo-tunnel paths|scan|select PATH VERSION|auto on|off [--config FILE] [--json]")
 	fmt.Fprintln(os.Stderr, "neo-tunnel migration inspect [--iran-dir DIR] [--peer-dir DIR] [--json]")
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "tunnel-create" {
+		return runTunnelCreate(ctx, args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "provision-executor" {
+		return runPeerExecutor(ctx, args[1:])
+	}
 	if len(args) > 0 && args[0] == "remote" {
 		return runRemote(ctx, args[1:], os.Stdout)
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"strings"
 
 	"neo-tunnel/internal/domain"
@@ -62,12 +63,15 @@ const (
 	RemoteCapabilities RemoteAction = "capabilities"
 	RemotePrepare      RemoteAction = "prepare"
 	RemoteInspect      RemoteAction = "inspect"
+	RemoteActivate     RemoteAction = "activate"
+	RemoteAbort        RemoteAction = "abort"
 )
 
 type RemoteAgentConfig struct {
 	Node       RemoteNode     `json:"node"`
 	Controller RemoteTrust    `json:"controller"`
 	Allow      []RemoteAction `json:"allow"`
+	Execute    bool           `json:"execute,omitempty"`
 }
 
 type Capabilities struct {
@@ -97,6 +101,26 @@ type PreparedReservation struct {
 	Claims     []domain.Claim  `json:"claims"`
 }
 
+// PeerPlan is exported by the peer from an operator-installed manifest.
+type PeerPlan struct {
+	Target    RemoteNode     `json:"target"`
+	Plan      store.Plan     `json:"plan"`
+	Carrier   netip.AddrPort `json:"carrier"`
+	ProxyPort uint16         `json:"proxy_port"`
+}
+
+type executionRequest struct {
+	Target  RemoteNode    `json:"target"`
+	Receipt store.Receipt `json:"receipt"`
+}
+
+type executionEvidence struct {
+	Peer        RemoteNode      `json:"peer"`
+	Controller  RemoteNode      `json:"controller"`
+	Operation   store.Operation `json:"operation"`
+	Observation string          `json:"observation"`
+}
+
 type RemoteError struct {
 	Code string `json:"code"`
 }
@@ -107,7 +131,7 @@ func validActions(actions []RemoteAction) bool {
 	seen := make(map[RemoteAction]bool, 3)
 	for _, action := range actions {
 		switch action {
-		case RemoteCapabilities, RemotePrepare, RemoteInspect:
+		case RemoteCapabilities, RemotePrepare, RemoteInspect, RemoteActivate, RemoteAbort:
 			if seen[action] {
 				return false
 			}

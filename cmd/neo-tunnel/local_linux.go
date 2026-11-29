@@ -15,7 +15,7 @@ import (
 )
 
 func runLocal(ctx context.Context, args []string, output io.Writer) error {
-	const usage = "neo-tunnel local plan --manifest FILE | apply --manifest FILE --plan FILE | inspect --request ID | resume --request ID"
+	const usage = "neo-tunnel local plan --manifest FILE | apply --manifest FILE --plan FILE | inspect --request ID | resume|peer-plan --request ID"
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		_, err := fmt.Fprintln(output, usage)
 		return err
@@ -30,7 +30,7 @@ func runLocal(ctx context.Context, args []string, output io.Writer) error {
 	case "apply":
 		flags.StringVar(&manifest, "manifest", "", "typed instance manifest")
 		flags.StringVar(&preview, "plan", "", "JSON plan from local plan")
-	case "inspect", "resume":
+	case "inspect", "resume", "peer-plan":
 		flags.StringVar(&request, "request", "", "recorded request ID")
 	default:
 		return fmt.Errorf("unknown local command %q", verb)
@@ -39,7 +39,7 @@ func runLocal(ctx context.Context, args []string, output io.Writer) error {
 		return err
 	}
 	if flags.NArg() != 0 || ((verb == "plan" || verb == "apply") && manifest == "") ||
-		(verb == "apply" && preview == "") || ((verb == "inspect" || verb == "resume") && request == "") {
+		(verb == "apply" && preview == "") || ((verb == "inspect" || verb == "resume" || verb == "peer-plan") && request == "") {
 		return errors.New(usage)
 	}
 	manager, err := provision.OpenSystemd()
@@ -49,6 +49,13 @@ func runLocal(ctx context.Context, args []string, output io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	encoder := json.NewEncoder(output)
+	if verb == "peer-plan" {
+		plan, err := manager.PeerPlan(ctx, request)
+		if err != nil {
+			return err
+		}
+		return encoder.Encode(plan)
+	}
 	if verb == "inspect" || verb == "resume" {
 		var report provision.LocalReport
 		if verb == "inspect" {

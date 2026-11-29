@@ -1,0 +1,13 @@
+[Unit]
+Description=NEO Tunnel peer provisioning socket
+
+[Socket]
+ListenStream=/run/neo-tunnel-provision/executor.sock
+DirectoryMode=0755
+SocketUser=root
+SocketGroup=neo
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

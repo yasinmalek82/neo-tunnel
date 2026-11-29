@@ -25,6 +25,11 @@ func (s Systemd) Activate(ctx context.Context, work Work) error {
 	if err := b.validate(ctx); err != nil {
 		return err
 	}
+	if b.manifest.kind() != "" {
+		if err := s.checkCreateListeners(ctx, b); err != nil {
+			return err
+		}
+	}
 	samples, err := sampleEngines(ctx, b)
 	if err != nil {
 		return err
@@ -104,7 +109,10 @@ func waitForListeners(ctx context.Context, b instanceBundle, index int) error {
 		if sample.unit.fields["ActiveState"] == "failed" {
 			return fmt.Errorf("systemd unit %s failed during startup", sample.unit.name)
 		}
-		ready := sample.report.Listeners[0].State == "owned"
+		ready := sample.loaded && sample.unit.running(filepath.Join(unitDir, sample.unit.name)) && sample.unit.fields["Job"] == ""
+		if len(sample.report.Listeners) != 0 {
+			ready = sample.report.Listeners[0].State == "owned"
+		}
 		if index == len(b.engines)-1 {
 			// The FRP proxy listener appears only after the peer registers.
 			for _, candidate := range samples {

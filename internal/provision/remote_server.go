@@ -1,15 +1,19 @@
 package provision
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"neo-tunnel/internal/domain"
 	"neo-tunnel/internal/durable"
@@ -22,8 +26,9 @@ type remoteBinding struct {
 }
 
 type remoteServer struct {
-	config RemoteAgentConfig
-	store  store.Store
+	config   RemoteAgentConfig
+	store    store.Store
+	executor *http.Client
 }
 
 // OpenRemoteAgent binds a dedicated Store to one peer and one authorized
@@ -37,6 +42,12 @@ func OpenRemoteAgent(ctx context.Context, config RemoteAgentConfig, agentState s
 		return nil, err
 	}
 	dir := filepath.Join(agentState, "remote-provision")
+	if config.Execute {
+		return openExecutionAgent(config, dir)
+	}
+	if slices.Contains(config.Allow, RemoteActivate) || slices.Contains(config.Allow, RemoteAbort) {
+		return nil, errors.New("systemd execution is required for activate or abort")
+	}
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
@@ -84,7 +95,7 @@ func OpenRemoteAgent(ctx context.Context, config RemoteAgentConfig, agentState s
 		return nil, err
 	}
 	config.Allow = slices.Clone(config.Allow)
-	return remoteServer{config, s}, nil
+	return remoteServer{config: config, store: s}, nil
 }
 
 func (s remoteServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +105,7 @@ func (s remoteServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case RemoteCapabilities:
 		method = http.MethodGet
-	case RemotePrepare, RemoteInspect:
+	case RemotePrepare, RemoteInspect, RemoteActivate, RemoteAbort:
 		method = http.MethodPost
 	default:
 		writeRemoteReply(w, http.StatusNotFound, &RemoteError{"unknown_operation"})
@@ -107,6 +118,10 @@ func (s remoteServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != method {
 		w.Header().Set("Allow", method)
 		writeRemoteReply(w, http.StatusMethodNotAllowed, &RemoteError{"wrong_method"})
+		return
+	}
+	if s.executor != nil {
+		s.forwardExecution(w, r)
 		return
 	}
 	switch action {
@@ -145,6 +160,10 @@ func (s remoteServer) prepare(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.Target != s.config.Node || request.Plan.ServerID != s.config.Node.ServerID {
 		writeRemoteReply(w, http.StatusConflict, &RemoteError{"wrong_target"})
+		return
+	}
+	if request.Plan.Kind != "" {
+		writeRemoteFailure(w, store.ErrInvalidPlan)
 		return
 	}
 	receipt, err := s.store.Reserve(r.Context(), request.Plan, request.PlanDigest)
@@ -200,6 +219,8 @@ func writeRemoteFailure(w http.ResponseWriter, err error) {
 		code = "request_mismatch"
 	case errors.Is(err, store.ErrStaleRevision):
 		code = "stale_revision"
+	case errors.Is(err, store.ErrStaleStage):
+		code = "unexpected_stage"
 	case errors.Is(err, store.ErrStaleFence):
 		code = "stale_generation"
 	case errors.Is(err, store.ErrOwnerBusy):
@@ -236,4 +257,69 @@ func writeRemoteFile(path string, value any) error {
 		return err
 	}
 	return durable.AtomicWrite(path, append(raw, '\n'), 0600)
+}
+
+const executorSocket = "/run/neo-tunnel-provision/executor.sock"
+
+func openExecutionAgent(config RemoteAgentConfig, reservationDir string) (http.Handler, error) {
+	// A reserve-only journal must remain in its original mode until its
+	// reservations can be explicitly migrated.
+	snapshot, err := store.New(reservationDir, config.Node.ServerID).Read()
+	if err != nil {
+		return nil, err
+	}
+	if snapshot.Revision != 0 {
+		return nil, errors.New("execution requires a peer without legacy remote reservations")
+	}
+	config.Allow = slices.Clone(config.Allow)
+	dialer := net.Dialer{Timeout: time.Second}
+	client := &http.Client{
+		Timeout:       4 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", executorSocket)
+		}},
+	}
+	return remoteServer{config: config, executor: client}, nil
+}
+
+func (s remoteServer) forwardExecution(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRemoteJSON+1))
+	if err != nil || len(raw) > maxRemoteJSON {
+		writeRemoteReply(w, http.StatusBadRequest, &RemoteError{"invalid_request"})
+		return
+	}
+	request, err := http.NewRequestWithContext(r.Context(), r.Method, "http://executor"+r.URL.Path, bytes.NewReader(raw))
+	if err != nil {
+		writeRemoteReply(w, http.StatusBadRequest, &RemoteError{"invalid_request"})
+		return
+	}
+	request.Header.Set("Neo-Controller-Server", s.config.Controller.Node.ServerID)
+	request.Header.Set("Neo-Controller-Incarnation", s.config.Controller.Node.Incarnation)
+	request.Header.Set("Neo-Controller-Certificate", s.config.Controller.Certificate)
+	response, err := s.executor.Do(request)
+	if err != nil {
+		writeRemoteFailure(w, err)
+		return
+	}
+	defer response.Body.Close()
+	if r.URL.Path == RemotePrefix+string(RemoteCapabilities) && response.StatusCode == http.StatusOK {
+		var caps Capabilities
+		if err := decodeRemoteJSON(response.Body, &caps, maxRemoteJSON); err != nil ||
+			caps.Peer != s.config.Node || caps.Controller != s.config.Controller.Node {
+			writeRemoteFailure(w, errors.New("unexpected executor identity"))
+			return
+		}
+		caps.Operations = s.config.Allow
+		writeRemoteReply(w, http.StatusOK, caps)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxRemoteJSON+1))
+	if err != nil || len(body) > maxRemoteJSON {
+		writeRemoteFailure(w, errors.New("invalid executor response"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(response.StatusCode)
+	_, _ = w.Write(body)
 }

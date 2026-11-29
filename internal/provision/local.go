@@ -67,6 +67,9 @@ func (r Local) Resume(ctx context.Context, receipt store.Receipt) error {
 			return err
 		}
 	}
+	if operation.Stage == store.Reverting {
+		return store.ErrStaleStage
+	}
 	if operation.Stage == store.Applied || operation.Stage == store.Reverted {
 		return nil
 	}

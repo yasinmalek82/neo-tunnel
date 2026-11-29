@@ -35,6 +35,13 @@ var (
 	ErrUnknownCommit   = durable.ErrUnknownCommit
 )
 
+type PlanKind string
+
+const (
+	CreateIngress PlanKind = "create-ingress"
+	CreatePeer    PlanKind = "create-peer"
+)
+
 type Stage string
 
 const (
@@ -42,6 +49,7 @@ const (
 	Applying       Stage = "Applying"
 	OutcomeUnknown Stage = "OutcomeUnknown"
 	Applied        Stage = "Applied"
+	Reverting      Stage = "Reverting"
 	Reverted       Stage = "Reverted"
 )
 
@@ -53,6 +61,7 @@ type Plan struct {
 	Generation       uint64         `json:"generation"`
 	ArtifactDigest   string         `json:"artifact_digest"`
 	Claims           []domain.Claim `json:"claims"`
+	Kind             PlanKind       `json:"kind,omitempty"`
 }
 
 func (p Plan) Digest() string {
@@ -75,11 +84,12 @@ type Receipt struct {
 }
 
 type Operation struct {
-	Receipt        Receipt `json:"receipt"`
-	OwnerID        string  `json:"owner_id"`
-	Generation     uint64  `json:"generation"`
-	ArtifactDigest string  `json:"artifact_digest"`
-	Stage          Stage   `json:"stage"`
+	Receipt        Receipt  `json:"receipt"`
+	OwnerID        string   `json:"owner_id"`
+	Generation     uint64   `json:"generation"`
+	ArtifactDigest string   `json:"artifact_digest"`
+	Stage          Stage    `json:"stage"`
+	Kind           PlanKind `json:"kind,omitempty"`
 }
 
 type Reservation struct {
@@ -160,13 +170,13 @@ func (s Store) Read() (Snapshot, error) {
 		if !domain.ValidResourceName(id) || id != op.Receipt.RequestID || !domain.ValidResourceName(op.OwnerID) ||
 			op.Generation == 0 || op.Receipt.Fence == 0 || op.Receipt.Fence != op.Receipt.Revision ||
 			op.Receipt.Revision > snapshot.Revision || !validStage(op.Stage) ||
-			!validDigest(op.ArtifactDigest) || !validDigest(op.Receipt.PlanDigest) {
+			!validKind(op.Kind) || (op.Stage == Reverting && op.Kind == "") || !validDigest(op.ArtifactDigest) || !validDigest(op.Receipt.PlanDigest) {
 			return Snapshot{}, errors.New("invalid operation in host snapshot")
 		}
 	}
 	for _, reservation := range snapshot.Reservations {
 		op, found := snapshot.Operations[reservation.RequestID]
-		if !found || op.Stage == Reverted || op.OwnerID != reservation.OwnerID || reservation.Generation != op.Generation ||
+		if !found || op.Kind == CreatePeer || op.Stage == Reverted || op.OwnerID != reservation.OwnerID || reservation.Generation != op.Generation ||
 			reservation.Claim.Validate() != nil {
 			return Snapshot{}, errors.New("reservation has invalid ownership")
 		}
@@ -178,7 +188,8 @@ func (s Store) Read() (Snapshot, error) {
 func (plan Plan) Validate(expectedDigest string) error {
 	if !domain.ValidResourceName(plan.ServerID) || !domain.ValidResourceName(plan.OwnerID) ||
 		!domain.ValidResourceName(plan.RequestID) || plan.Generation == 0 ||
-		!validDigest(plan.ArtifactDigest) || len(plan.Claims) == 0 || len(plan.Claims) > maxPlanClaims {
+		!validDigest(plan.ArtifactDigest) || !validKind(plan.Kind) || len(plan.Claims) > maxPlanClaims ||
+		(plan.Kind == CreatePeer) != (len(plan.Claims) == 0) || (plan.Kind != "" && plan.Generation != 1) {
 		return ErrInvalidPlan
 	}
 	digest := plan.Digest()
@@ -229,7 +240,7 @@ func (s Store) Reserve(ctx context.Context, plan Plan, expectedDigest string) (R
 	}
 	snapshot.Revision++
 	receipt := Receipt{plan.RequestID, digest, snapshot.Revision, snapshot.Revision}
-	snapshot.Operations[plan.RequestID] = Operation{receipt, plan.OwnerID, plan.Generation, plan.ArtifactDigest, Reserved}
+	snapshot.Operations[plan.RequestID] = Operation{receipt, plan.OwnerID, plan.Generation, plan.ArtifactDigest, Reserved, plan.Kind}
 	for _, claim := range plan.Claims {
 		claim.Listener.Address = claim.Listener.Address.Unmap()
 		snapshot.Reservations = append(snapshot.Reservations, Reservation{plan.OwnerID, plan.RequestID, plan.Generation, claim})
@@ -307,7 +318,7 @@ func (s Store) Advance(ctx context.Context, receipt Receipt, from, to Stage) err
 		return err
 	}
 	op, found := snapshot.Operations[receipt.RequestID]
-	if !found || op.Receipt != receipt {
+	if !found || op.Receipt != receipt || (to == Reverting && op.Kind == "") {
 		return ErrStaleFence
 	}
 	if op.Stage == to {
@@ -333,9 +344,13 @@ func (s Store) Advance(ctx context.Context, receipt Receipt, from, to Stage) err
 	return s.write(snapshot)
 }
 
+func validKind(kind PlanKind) bool {
+	return kind == "" || kind == CreatePeer || kind == CreateIngress
+}
+
 func validStage(stage Stage) bool {
 	switch stage {
-	case Reserved, Applying, OutcomeUnknown, Applied, Reverted:
+	case Reserved, Applying, OutcomeUnknown, Applied, Reverting, Reverted:
 		return true
 	default:
 		return false
@@ -353,11 +368,15 @@ func validDigest(digest string) bool {
 func validTransition(from, to Stage) bool {
 	switch from {
 	case Reserved:
-		return to == Applying
+		return to == Applying || to == Reverting
 	case Applying:
-		return to == Applied || to == OutcomeUnknown || to == Reverted
+		return to == Applied || to == OutcomeUnknown || to == Reverted || to == Reverting
 	case OutcomeUnknown:
-		return to == Applied || to == Reverted
+		return to == Applied || to == Reverted || to == Reverting
+	case Applied:
+		return to == Reverting
+	case Reverting:
+		return to == Reverted
 	default:
 		return false
 	}

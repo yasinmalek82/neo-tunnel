@@ -11,7 +11,8 @@
 | M2 · مالکیت و journal محلی | [مدل listener](../internal/domain/reservation.go)، [snapshot](../internal/store/snapshot.go) و [reconciler محلی](../internal/provision/local.go) پیاده و آزمایش شده‌اند. آزمون adapter قدیمی آزمایشگاه برای FRP و HAProxy باقی است. فرمان اختیاری M3a از همین journal استفاده می‌کند. |
 | M3a · اجرای محلی قابل‌بازیابی | ایجاد نسل اول TCP در سمت ایران با `neo-tunnel local` و peer از پیش پیکربندی‌شده پیاده شد. آزمایش انتها‌به‌انتها در Linux/systemd arm64 اجرا شد. ساخت Linux amd64 موفق بود و آزمون کامل runtime آن در این محیط مسدود شد. |
 | M3b · رزرو احرازشدهٔ راه دور | قرارداد opt-in نسخهٔ ۲ برای capability، رزرو و بازیابی receipt پیاده شد. بازیابی ACK پس از راه‌اندازی فرایندهای تازه روی دو میزبان آزمایشگاهی Linux/systemd arm64 تأیید شد. |
-| ادامهٔ M3 · فعال‌سازی دو سر و بازیابی کنسولی | بازیابی پاسخ گم‌شدهٔ enrollment و اعتبارسنجی امضای plan آفلاین پیاده شده‌اند. remote Activate، اتصال بستهٔ امضاشده و receipt به اجرای کنسولی و تمرین بازیابی دو میزبان باقی‌اند. |
+| M3c · فعال‌سازی آنلاین دو سر | فرمان یکپارچهٔ ایجاد نسل اول TCP، تأیید دادهٔ رفت‌وبرگشت، ادامه از journal و لغو قبل از Ready در آزمایشگاه دو میزبان Linux/systemd arm64 تأیید شدند. اجرای amd64 باقی است. |
+| ادامهٔ M3 · بازیابی کنسولی | بازیابی پاسخ گم‌شدهٔ enrollment و اعتبارسنجی امضای plan آفلاین پیاده شده‌اند. اتصال بستهٔ امضاشده و receipt به اجرای کنسولی و تمرین بازیابی دو میزبان باقی‌اند. |
 | M4 · چند peer و چند تونل | منتظر M3. معیار پذیرش، دو peer و دست‌کم سه تونل با آزمون استقلال stop، delete و upgrade، و تحویل ماندگار اختیار نوشتن از نصب قدیمی است. |
 | M5 · WSS | منتظر M4. معیار پذیرش، اعتبارسنجی گواهی، payload واقعی و reconnect با باینری بسته‌بندی‌شده در هر دو معماری است. |
 | M6 · Link Lab | Quick و Extended باید از scan و calibration فعلی استفاده کنند و بودجهٔ مشترک، نتیجهٔ ناقص و بازپخش شواهد را پوشش دهند. |
@@ -20,7 +21,7 @@
 
 این شاخه یک checkpoint توسعه است. راه‌اندازی و ادارهٔ نصب موجود همچنان از CLI و writer قدیمی استفاده می‌کند. ساخت بستهٔ محلی با `deploy/package-release` یک بستهٔ آزمایشگاهی می‌سازد. نصب، ارتقا و آزمون محصول در کانتینر ایزوله انجام شده‌اند و پذیرش میدانی و انتشار نسخهٔ جدید باقی‌اند.
 
-گزارش M3a و M3b بر اساس کد و آزمون‌های worktree توسعه است. کد این دو مرحله فعلاً در همان worktree نگهداری می‌شود. بازتولید آزمون‌ها به checkout دارای پیاده‌سازی و اسکریپت‌های همان مرحله نیاز دارد.
+گزارش مراحل M3 بر اساس کد و آزمون‌های worktree توسعه است. خط مبنای محلی M3a و M3b در `4ee88fc` ثبت شد. بازتولید آزمون‌ها به checkout دارای پیاده‌سازی و اسکریپت‌های همان مرحله نیاز دارد.
 
 ## بررسی یک نصب موجود
 
@@ -215,7 +216,46 @@ python3 tests/m3a_lab.py --image "neo-m3a-systemd:$arch" --fixture "$fixture" --
 | آزمایش دو میزبان با systemd | موفق | اجرا نشد. ساخت image و اجرای باینری در Docker میزبان با `exec format error` متوقف شد. |
 | regression آزمایش M3a | موفق | اجرا نشد. همان مانع اجرای amd64 برقرار بود. |
 
-برای remote Activate، binding receipt رزرو به intent فعال‌سازی، inventory مشترک و بررسی مالکیت واقعی اثر روی peer، بازیابی job نیمه‌تمام و compensation امن باقی‌اند. مسیر کنسول به اعتماد کلید امضا، بسته و receipt قابل‌انتقال و replay-safe، و تمرین دو میزبان هنگام قطع کامل مسیر مدیریت نیاز دارد. تغییر incarnation یا pin برای journalهای موجود به رویهٔ کنسولی نیاز دارد.
+مسیر کنسول به اعتماد کلید امضا، بسته و receipt قابل‌انتقال و replay-safe، و تمرین دو میزبان هنگام قطع کامل مسیر مدیریت نیاز دارد. تغییر incarnation یا pin برای journalهای موجود به رویهٔ کنسولی نیاز دارد.
+
+## فعال‌سازی آنلاین M3c
+
+برای این مرحله یک جفت میزبان Linux با systemd و cgroup v2 آماده کنید. باینری‌های FRP و HAProxy باید root-owned و با SHA-256 ثبت‌شده در inventory باشند. carrier روی IP مشخص ایران و پورتی آزمایشی باز می‌شود. دسترسی شبکه به آن را به peer آزمایش محدود کنید. ingress و مقصد پروب روی loopback هستند. روی ایران، listenerهای رزروشدهٔ نصب قدیمی، از جمله پورت‌هایی که فعلاً باز نیستند، را در `protected_listeners` inventory ثبت کنید.
+
+1. در ایران از inventory مرحلهٔ M3a با شناسهٔ همان کنترل‌کنندهٔ mTLS استفاده کنید. روی peer، inventory در `/etc/neo-tunnel-local/inventory.json` از `version` برابر ۱، `server_id`، `incarnation`، `frpc` با `path` و `sha256`، و `controller` با `node` و `certificate_sha256` تشکیل می‌شود. هویت‌ها و pin باید با تنظیم عامل برابر باشند.
+2. روی peer نمونه‌های `neo-provision-executor.socket` و `neo-provision-executor.service` را از پوشهٔ `examples/provision-systemd` نصب کنید. فایل اجرایی سرویس در نمونه `/usr/local/bin/neo-tunnel` است. `systemctl daemon-reload` و `systemctl enable --now neo-provision-executor.socket` را اجرا کنید. عامل مدیریت با کاربر و گروه `neo` اجرا می‌شود. در تنظیم `remote_provisioning` همان عامل، `execute: true` را اضافه کنید و `capabilities`، `prepare`، `inspect`، `activate` و `abort` را در `allow` بگذارید. این حالت برای peer بدون رزرو در journal صرفاً رزرو M3b است. پس از اعمال تنظیمات، عامل را راه‌اندازی مجدد کنید.
+3. manifest ایران همان فیلدهای نمونهٔ M3a را دارد و یک بخش `tls` با مسیر مطلق فایل‌های خصوصی `cert`، `key` و `ca` می‌گیرد. در peer، فایل `/etc/neo-tunnel-local/peer/REQUEST.json` را با همان `request_id`، `owner_id`، `generation: 1`، `control`، `proxy_port` و توکن تنظیم کنید. در peer به‌جای `ingress`، آدرس `service` مانند `127.0.0.1:19001` و در `tls` علاوه بر سه فایل، `server_name` مطابق SAN گواهی سرور FRP را بگذارید. فایل‌های manifest و TLS را root-owned با mode 0600 نگه دارید. روی همین پورت مقصد `backhaul-probe serve --listen 127.0.0.1:19001` را اجرا کنید. [راهنمای TLS دوطرفهٔ FRP](https://gofrp.org/en/docs/features/common/network/network-tls/)
+
+روی peer طرح عمومی را تولید کنید. فقط همین JSON را به ایران منتقل کنید.
+
+```sh
+sudo neo-tunnel local peer-plan --request example-request > peer-plan.json
+```
+
+روی ایران از تنظیم mTLS کنترل‌کنندهٔ M3b با pin همان peer استفاده کنید.
+
+```sh
+sudo neo-tunnel tunnel-create start --config controller.json \
+  --manifest /etc/neo-tunnel-local/example-request.json --peer-plan peer-plan.json
+sudo neo-tunnel tunnel-create status --config controller.json --request example-request
+sudo neo-tunnel tunnel-create resume --config controller.json --request example-request
+sudo neo-tunnel tunnel-create abort --config controller.json --request example-request
+```
+
+- `start` پیش از اثر، intent و رسیدها را ثبت می‌کند. سپس frpc، بعد frps و HAProxy آغاز می‌شوند. `Ready` به شواهد systemd هر دو میزبان و پاسخ صحیح به چالش تصادفی از ورودی آزمایشی نیاز دارد. `status` journal محلی را می‌خواند. `resume` از همان رسیدها استفاده می‌کند و شواهد جاری و پاسخ مقصد را دوباره می‌سنجد.
+- `OutcomeUnknown` یا خروج غیرصفر به معنی نیاز به بازسنجی است. `abort` پیش از ثبت `Ready` مجاز است. در جریان لغو، قبل از آزادکردن رزرو، unitها به‌شکل ماندگار mask می‌شوند و نبود job، فرایند و listener تأیید می‌شود. `abort` و `resume` را با همان شناسه تکرار کنید.
+- در حالت اجرای M3c، `Prepare` و `Inspect` شواهد عملیات و مشاهدهٔ زنده را می‌دهند. `Activate` و `Abort` به `target` و رسید کامل و به مجوز مستقل همان عملیات نیاز دارند. عامل احراز هویت‌شده درخواست را از سوکت محلی به executor می‌رساند. executor بر اساس هویت ثبت‌شده و manifest خصوصی همان درخواست، فقط واحد FRP تولیدشده را مدیریت می‌کند. frpc خروجی مالک عملیات و unit است و claim ورودی ندارد.
+
+آزمایش M3c از همان fixtureهای M3a به‌همراه باینری `backhaul-probe` استفاده می‌کند.
+
+```sh
+install -m 755 "build/linux-$arch/backhaul-probe" "$fixture/backhaul-probe"
+python3 tests/m3c_lab.py --image "neo-m3a-systemd:$arch" --fixture "$fixture" --platform "linux/$arch"
+```
+
+در آزمایش دو میزبان Linux/systemd arm64، قطع کنترل‌کننده پس از رزرو فقط ایران و گم‌شدن پاسخ‌های `Prepare` و `Activate` با همان دو رسید بازیابی شدند. رسید قدیمی، گواهی CA-معتبر با pin اشتباه و listener خارجی رد شدند. دو اجرای هم‌زمان به همان نتیجه رسیدند. لغو یک job معلق بعد از قطع کنترل‌کننده، mask ماندگار و آزادسازی رزروها را تأیید کرد. نشست TCP قبلی و route map آن طی عملیات دست‌نخورده ماندند. ری‌استارت هر میزبان به‌صورت جداگانه، بازیابی تونل آماده را نشان داد. آزمون‌های M3a و M3b نیز روی arm64 موفق بودند.
+
+ساخت هر دو معماری موفق بود. در Docker این میزبان، اجرای systemd از image amd64 با `exec format error` مسدود شد. آزمون کامل Linux/systemd amd64 به محیط دارای اجرای بومی نیاز دارد.
 
 ## بازتولید اعتبارسنجی
 

@@ -96,7 +96,7 @@ func (c *RemoteClient) exchange(ctx context.Context, action RemoteAction, reques
 func (c *RemoteClient) matches(request PrepareRequest, result PreparedReservation) bool {
 	op := result.Operation
 	return result.Peer == c.config.Peer.Node && result.Controller == c.config.Node &&
-		op.Stage == store.Reserved && op.OwnerID == request.Plan.OwnerID &&
+		op.Stage == store.Reserved && op.Kind == request.Plan.Kind && op.OwnerID == request.Plan.OwnerID &&
 		op.Generation == request.Plan.Generation && op.ArtifactDigest == request.Plan.ArtifactDigest &&
 		op.Receipt.RequestID == request.Plan.RequestID && op.Receipt.PlanDigest == request.PlanDigest &&
 		op.Receipt.Revision != 0 && op.Receipt.Revision-1 == request.Plan.ExpectedRevision &&

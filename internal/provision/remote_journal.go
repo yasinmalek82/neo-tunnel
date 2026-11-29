@@ -35,6 +35,9 @@ func (c *RemoteClient) Prepare(ctx context.Context, plan store.Plan, digest stri
 	if plan.ServerID != c.config.Peer.Node.ServerID {
 		return RemoteIntent{}, errors.New("plan targets a different peer")
 	}
+	if plan.Kind != "" {
+		return RemoteIntent{}, errors.New("use tunnel-create for a two-host plan")
+	}
 	if err := plan.Validate(digest); err != nil {
 		return RemoteIntent{}, err
 	}
