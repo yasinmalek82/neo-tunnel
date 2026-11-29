@@ -13,8 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
-	"time"
 
 	"neo-tunnel/internal/domain"
 	"neo-tunnel/internal/durable"
@@ -27,6 +25,7 @@ const (
 )
 
 var (
+	ErrInvalidPlan     = errors.New("invalid reservation plan")
 	ErrPlanDigest      = errors.New("plan digest does not match preview")
 	ErrRequestMismatch = errors.New("request ID is already bound to a different plan")
 	ErrStaleRevision   = errors.New("snapshot revision changed after planning")
@@ -175,25 +174,38 @@ func (s Store) Read() (Snapshot, error) {
 	return snapshot, nil
 }
 
-func (s Store) Reserve(ctx context.Context, plan Plan, expectedDigest string) (Receipt, error) {
-	if s.serverID != plan.ServerID || !domain.ValidResourceName(plan.OwnerID) || !domain.ValidResourceName(plan.RequestID) ||
-		plan.Generation == 0 || !validDigest(plan.ArtifactDigest) || len(plan.Claims) == 0 || len(plan.Claims) > maxPlanClaims {
-		return Receipt{}, errors.New("invalid reservation plan")
+// Validate checks plan structure and the caller's expected digest without writing.
+func (plan Plan) Validate(expectedDigest string) error {
+	if !domain.ValidResourceName(plan.ServerID) || !domain.ValidResourceName(plan.OwnerID) ||
+		!domain.ValidResourceName(plan.RequestID) || plan.Generation == 0 ||
+		!validDigest(plan.ArtifactDigest) || len(plan.Claims) == 0 || len(plan.Claims) > maxPlanClaims {
+		return ErrInvalidPlan
 	}
 	digest := plan.Digest()
 	if digest == "" || digest != expectedDigest {
-		return Receipt{}, ErrPlanDigest
+		return ErrPlanDigest
 	}
 	for index, current := range plan.Claims {
 		if err := current.Validate(); err != nil {
-			return Receipt{}, err
+			return errors.Join(ErrInvalidPlan, err)
 		}
 		for _, prior := range plan.Claims[:index] {
 			if current.Listener.Overlaps(prior.Listener) {
-				return Receipt{}, errors.New("plan contains overlapping claims")
+				return fmt.Errorf("%w: overlapping claims", ErrInvalidPlan)
 			}
 		}
 	}
+	return nil
+}
+
+func (s Store) Reserve(ctx context.Context, plan Plan, expectedDigest string) (Receipt, error) {
+	if s.serverID != plan.ServerID {
+		return Receipt{}, ErrInvalidPlan
+	}
+	if err := plan.Validate(expectedDigest); err != nil {
+		return Receipt{}, err
+	}
+	digest := expectedDigest
 	unlock, err := s.lock(ctx)
 	if err != nil {
 		return Receipt{}, err
@@ -212,28 +224,8 @@ func (s Store) Reserve(ctx context.Context, plan Plan, expectedDigest string) (R
 		}
 		return existing.Receipt, nil
 	}
-	if snapshot.Revision != plan.ExpectedRevision {
-		return Receipt{}, ErrStaleRevision
-	}
-	for _, existing := range snapshot.Operations {
-		if existing.OwnerID == plan.OwnerID {
-			if existing.Stage != Applied && existing.Stage != Reverted {
-				return Receipt{}, ErrOwnerBusy
-			}
-			if plan.Generation <= existing.Generation {
-				return Receipt{}, ErrStaleFence
-			}
-		}
-	}
-	for _, requested := range plan.Claims {
-		for _, current := range snapshot.Reservations {
-			if requested.Listener.Overlaps(current.Claim.Listener) {
-				return Receipt{}, &PortConflict{requested.Listener, current.OwnerID}
-			}
-		}
-	}
-	if snapshot.Revision == math.MaxUint64 {
-		return Receipt{}, errors.New("snapshot revision exhausted")
+	if err := CheckNewPlan(snapshot, plan); err != nil {
+		return Receipt{}, err
 	}
 	snapshot.Revision++
 	receipt := Receipt{plan.RequestID, digest, snapshot.Revision, snapshot.Revision}
@@ -246,6 +238,57 @@ func (s Store) Reserve(ctx context.Context, plan Plan, expectedDigest string) (R
 		return Receipt{}, err
 	}
 	return receipt, nil
+}
+
+// CheckNewPlan previews the journal constraints for a new, structurally
+// valid plan. Reserve repeats them against the locked snapshot.
+func CheckNewPlan(snapshot Snapshot, plan Plan) error {
+	if snapshot.Revision != plan.ExpectedRevision {
+		return ErrStaleRevision
+	}
+	for _, existing := range snapshot.Operations {
+		if existing.OwnerID == plan.OwnerID {
+			if existing.Stage != Applied && existing.Stage != Reverted {
+				return ErrOwnerBusy
+			}
+			if plan.Generation <= existing.Generation {
+				return ErrStaleFence
+			}
+		}
+	}
+	for _, requested := range plan.Claims {
+		for _, current := range snapshot.Reservations {
+			if requested.Listener.Overlaps(current.Claim.Listener) {
+				return &PortConflict{requested.Listener, current.OwnerID}
+			}
+		}
+	}
+	if snapshot.Revision == math.MaxUint64 {
+		return errors.New("snapshot revision exhausted")
+	}
+	return nil
+}
+
+// ConfirmOperation makes a previously observed replacement durable before
+// an executor relies on it. An ambiguous fsync is never authority to act.
+func (s Store) ConfirmOperation(ctx context.Context, operation Operation) error {
+	unlock, err := s.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	snapshot, err := s.Read()
+	if err != nil {
+		return err
+	}
+	current, found := snapshot.Operations[operation.Receipt.RequestID]
+	if !found || current.Receipt != operation.Receipt {
+		return ErrStaleFence
+	}
+	if current != operation {
+		return ErrStaleStage
+	}
+	return durable.ConfirmReplacement(s.dir)
 }
 
 // Advance records a step intent or its outcome. An unknown outcome retains
@@ -341,26 +384,5 @@ func (s Store) lock(ctx context.Context) (func(), error) {
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(filepath.Join(s.dir, ".snapshot.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() { _ = file.Close() }, nil
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			_ = file.Close()
-			return nil, err
-		}
-		select {
-		case <-ctx.Done():
-			_ = file.Close()
-			return nil, ctx.Err()
-		case <-tick.C:
-		}
-	}
+	return durable.Lock(ctx, filepath.Join(s.dir, ".snapshot.lock"))
 }

@@ -15,12 +15,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"neo-tunnel/internal/provision"
 )
 
 const cadence = 5 * time.Second
 const baselineWindow = 15 * time.Minute
 
 type agent struct {
+	remote         http.Handler
 	config         AgentConfig
 	mu             sync.Mutex
 	history        []Reading
@@ -93,6 +96,10 @@ func (a *agent) latest() *Reading {
 }
 
 func (a *agent) handle(w http.ResponseWriter, r *http.Request) {
+	if a.remote != nil && strings.HasPrefix(r.URL.Path, provision.RemotePrefix) {
+		a.remote.ServeHTTP(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/v1/reports/") {
 		receiveReport(a.config.StateDir, w, r)
 		return
@@ -257,6 +264,12 @@ func serveAgent(ctx context.Context, config AgentConfig) error {
 		return err
 	}
 	a := agent{config: config}
+	if config.RemoteProvisioning != nil {
+		a.remote, err = provision.OpenRemoteAgent(ctx, *config.RemoteProvisioning, config.StateDir)
+		if err != nil {
+			return err
+		}
+	}
 	if err := readJSON(filepath.Join(config.StateDir, "lease.json"), &a.lease); err != nil && !os.IsNotExist(err) {
 		return err
 	}
